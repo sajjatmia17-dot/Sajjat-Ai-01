@@ -8,6 +8,7 @@ import {
   getPhoneControlStatus,
   analyzeScreenWithGemini,
   processPhoneVoiceCommand,
+  processPhoneVoiceAudioCommand,
 } from "./server/phoneControlService";
 import {
   executeUniversalSearch,
@@ -25,8 +26,17 @@ import {
   getAdminAuditLogs,
   verifyAdminPanelPasscode,
   updateAdminPanelPasscode,
+  isAdminPasscodeConfigured,
   type AdminRequest,
 } from "./server/adminAuthService";
+import {
+  getPublicIntegrityPolicy,
+  getAdminIntegrityState,
+  updateIntegrityPolicy,
+  recordTamperAlert,
+  clearTamperAlerts,
+  checkTamperReportRateLimit,
+} from "./server/resourceIntegrityService";
 import {
   executeChatWithFallback,
   listAdminProvidersMasked,
@@ -41,6 +51,21 @@ import {
 
 dotenv.config();
 
+// Dedicated module-scope v1beta client for Live API (BidiGenerateContent is v1beta-only)
+const DEFAULT_GEMINI_KEY = (process.env.GEMINI_API_KEY || "").trim();
+const moduleLiveAi =
+  DEFAULT_GEMINI_KEY && DEFAULT_GEMINI_KEY !== "MY_GEMINI_API_KEY"
+    ? new GoogleGenAI({
+        apiKey: DEFAULT_GEMINI_KEY,
+        apiVersion: "v1beta",
+        httpOptions: {
+          headers: {
+            "User-Agent": "aistudio-build",
+          },
+        },
+      })
+    : null;
+
 const app = express();
 const server = http.createServer(app);
 // Port 3000 is required by the container reverse proxy architecture.
@@ -50,13 +75,33 @@ const PORT = Number(process.env.PORT) || 3000;
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ extended: true, limit: "50mb" }));
 
-// Enable lightweight CORS for cross-origin requests from Netlify
+// Strict CORS for /api/admin/* routes; permissive CORS for non-admin public endpoints
+const ALLOWED_ADMIN_ORIGINS = new Set<string>(
+  [
+    "https://sajjatai-01.netlify.app",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    (process.env.APP_URL || "").trim().replace(/\/$/, ""),
+  ].filter(Boolean)
+);
+
 app.use((req, res, next) => {
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  const origin = String(req.headers.origin || "").replace(/\/$/, "");
+  const isAdminRoute = req.path.startsWith("/api/admin");
+
+  if (isAdminRoute) {
+    if (origin && ALLOWED_ADMIN_ORIGINS.has(origin)) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Vary", "Origin");
+    }
+  } else {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+  }
+
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, PATCH, DELETE");
   if (req.method === "OPTIONS") {
-    return res.sendStatus(200);
+    return res.sendStatus(isAdminRoute && origin && !ALLOWED_ADMIN_ORIGINS.has(origin) ? 403 : 200);
   }
   next();
 });
@@ -366,6 +411,15 @@ app.post("/api/admin/verify-passcode", requireAdminMiddleware, (req: AdminReques
   const ip = String(req.headers["x-forwarded-for"] || req.socket?.remoteAddress || "unknown");
   const userAgent = String(req.headers["user-agent"] || "").slice(0, 120);
 
+  if (!isAdminPasscodeConfigured()) {
+    return res.status(503).json({
+      authorized: false,
+      needsSetup: true,
+      error:
+        "অ্যাডমিন প্যানেল পাসওয়ার্ড এখনো সেট করা হয়নি। Settings → Secrets-এ ADMIN_PANEL_PASSCODE সেট করুন অথবা প্রথমবার /api/admin/bootstrap-passcode দিয়ে পাসওয়ার্ড নির্ধারণ করুন।",
+    });
+  }
+
   if (!verifyAdminPanelPasscode(passcode)) {
     recordAdminAudit({
       action: "ADMIN_PASSCODE_FAILED",
@@ -401,6 +455,31 @@ app.post("/api/admin/verify-passcode", requireAdminMiddleware, (req: AdminReques
     uid: admin.uid,
     timestamp: new Date().toISOString(),
   });
+});
+
+// One-time bootstrap route for verified admin when no env passcode or hash exists yet
+app.post("/api/admin/bootstrap-passcode", requireAdminMiddleware, (req: AdminRequest, res) => {
+  if (isAdminPasscodeConfigured()) {
+    return res.status(409).json({
+      success: false,
+      error: "অ্যাডমিন পাসওয়ার্ড ইতিমধ্যেই কনফিগার করা আছে। পরিবর্তনের জন্য /api/admin/change-passcode ব্যবহার করুন।",
+    });
+  }
+  const newPasscode = typeof req.body?.newPasscode === "string" ? req.body.newPasscode : "";
+  try {
+    updateAdminPanelPasscode(newPasscode);
+    recordAdminAudit({
+      action: "ADMIN_PASSCODE_BOOTSTRAPPED",
+      status: "success",
+      actorEmail: req.verifiedAdmin!.email,
+      actorUid: req.verifiedAdmin!.uid,
+      path: "/api/admin/bootstrap-passcode",
+      details: "Verified admin set initial scrypt-hashed panel passcode.",
+    });
+    return res.json({ success: true, message: "প্রাথমিক অ্যাডমিন প্যানেল পাসওয়ার্ড নিরাপদে সংরক্ষণ করা হয়েছে।" });
+  } catch (err: any) {
+    return res.status(400).json({ success: false, error: err?.message || "পাসওয়ার্ড সেট করা যায়নি।" });
+  }
 });
 
 // Change Admin Panel Passcode (Requires verified admin + valid current passcode)
@@ -461,6 +540,99 @@ app.get("/api/admin/audit-logs", requireAdminMiddleware, (req: AdminRequest, res
     timestamp: new Date().toISOString(),
   });
 });
+
+// Public non-secret APK integrity policy (SHA-256 hashes only; no secrets or alert logs)
+app.get("/api/security/public-integrity-policy", (_req, res) => {
+  return res.json({
+    success: true,
+    policy: getPublicIntegrityPolicy(),
+  });
+});
+
+// Rate-limited endpoint for APK tampering alerts reported by SecurityIntegrityVerifier.kt
+app.post("/api/security/tamper-report", (req, res) => {
+  const ip = String(req.headers["x-forwarded-for"] || req.socket?.remoteAddress || "unknown")
+    .split(",")[0]
+    .trim();
+  if (!checkTamperReportRateLimit(ip)) {
+    return res.status(429).json({
+      success: false,
+      error: "Too many security reports from this address. Please wait a minute.",
+    });
+  }
+
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  if (!body.packageName || typeof body.packageName !== "string") {
+    return res.status(400).json({ success: false, error: "packageName is required." });
+  }
+
+  const alert = recordTamperAlert(body, ip, String(req.headers["user-agent"] || ""));
+  recordAdminAudit({
+    action: "APK_TAMPER_ALERT_RECEIVED",
+    status: "denied",
+    actorEmail: "android-client",
+    ip,
+    userAgent: String(req.headers["user-agent"] || "").slice(0, 120),
+    path: "/api/security/tamper-report",
+    details: `${alert.packageName} v${alert.versionName}: ${alert.summary}`.slice(0, 200),
+  });
+
+  return res.status(201).json({
+    success: true,
+    alertId: alert.id,
+    receivedAt: alert.receivedAt,
+  });
+});
+
+// Strict Admin-only Android Resource Integrity Policy & Tamper Alert Console
+app.get("/api/admin/resource-integrity", requireAdminMiddleware, (req: AdminRequest, res) => {
+  const limit = Number(req.query.limit) || 100;
+  return res.json({
+    success: true,
+    ...getAdminIntegrityState(limit),
+    timestamp: new Date().toISOString(),
+  });
+});
+
+app.post("/api/admin/resource-integrity", requireAdminMiddleware, (req: AdminRequest, res) => {
+  try {
+    const policy = updateIntegrityPolicy(
+      req.body && typeof req.body === "object" ? req.body : {},
+      req.verifiedAdmin!.email
+    );
+    recordAdminAudit({
+      action: "RESOURCE_INTEGRITY_POLICY_UPDATED",
+      status: "success",
+      actorEmail: req.verifiedAdmin!.email,
+      actorUid: req.verifiedAdmin!.uid,
+      path: "/api/admin/resource-integrity",
+      details: `Updated integrity pins for ${policy.packageName} v${policy.versionName} (mode=${policy.enforceMode}).`,
+    });
+    return res.json({ success: true, policy, timestamp: new Date().toISOString() });
+  } catch (err: any) {
+    return res.status(400).json({
+      success: false,
+      error: err?.message || "Integrity policy update failed.",
+    });
+  }
+});
+
+app.post(
+  "/api/admin/resource-integrity/clear-alerts",
+  requireAdminMiddleware,
+  (req: AdminRequest, res) => {
+    const cleared = clearTamperAlerts();
+    recordAdminAudit({
+      action: "TAMPER_ALERTS_CLEARED",
+      status: "success",
+      actorEmail: req.verifiedAdmin!.email,
+      actorUid: req.verifiedAdmin!.uid,
+      path: "/api/admin/resource-integrity/clear-alerts",
+      details: `Cleared ${cleared} tamper alert record(s).`,
+    });
+    return res.json({ success: true, cleared });
+  }
+);
 
 // List All Masked Providers + Live Diagnostics (Strict Admin Only)
 app.get("/api/admin/providers", requireAdminMiddleware, (_req: AdminRequest, res) => {
@@ -2092,16 +2264,19 @@ app.get("/Sajjat_AI.html", (req, res) => {
 // 📱 Sajjat Ai Phone Control API Endpoints & Live WS
 // ----------------------------------------------------
 app.get("/api/phone-control/status", (_req, res) => {
-  return res.json(getPhoneControlStatus("node-server"));
+  const activeKey = getProviderApiKey("gemini") || (process.env.GEMINI_API_KEY || "").trim();
+  return res.json(getPhoneControlStatus("node-server", activeKey));
 });
 
 app.post("/api/phone-control/analyze", async (req, res) => {
   try {
+    const activeKey = getProviderApiKey("gemini") || (process.env.GEMINI_API_KEY || "").trim();
     const result = await analyzeScreenWithGemini({
       imageBase64: req.body?.imageBase64 || "",
       mimeType: req.body?.mimeType || "image/jpeg",
       question: req.body?.question || "",
       language: req.body?.language === "en" ? "en" : "bn",
+      apiKeyOverride: activeKey,
     });
     const status =
       result.success ? 200 : result.errorCode === "INVALID_INPUT" ? 400 : result.errorCode === "MISSING_API_KEY" ? 503 : 500;
@@ -2118,11 +2293,13 @@ app.post("/api/phone-control/analyze", async (req, res) => {
 
 app.post("/api/phone-control/voice", async (req, res) => {
   try {
+    const activeKey = getProviderApiKey("gemini") || (process.env.GEMINI_API_KEY || "").trim();
     const result = await processPhoneVoiceCommand({
       text: req.body?.text || "",
       language: req.body?.language === "en" ? "en" : "bn",
       hasScreenShare: Boolean(req.body?.hasScreenShare),
       history: Array.isArray(req.body?.history) ? req.body.history : [],
+      apiKeyOverride: activeKey,
     });
     const status =
       result.success ? 200 : result.errorCode === "INVALID_INPUT" ? 400 : result.errorCode === "MISSING_API_KEY" ? 503 : 500;
@@ -2132,6 +2309,30 @@ app.post("/api/phone-control/voice", async (req, res) => {
       success: false,
       errorCode: "API_ERROR",
       error: err?.message || "ভয়েস নির্দেশ সার্ভার ত্রুটি।",
+      timestamp: new Date().toISOString(),
+    });
+  }
+});
+
+app.post("/api/phone-control/voice-audio", async (req, res) => {
+  try {
+    const activeKey = getProviderApiKey("gemini") || (process.env.GEMINI_API_KEY || "").trim();
+    const result = await processPhoneVoiceAudioCommand({
+      audioBase64: req.body?.audioBase64 || "",
+      mimeType: req.body?.mimeType || "audio/webm",
+      language: req.body?.language === "en" ? "en" : "bn",
+      hasScreenShare: Boolean(req.body?.hasScreenShare),
+      history: Array.isArray(req.body?.history) ? req.body.history : [],
+      apiKeyOverride: activeKey,
+    });
+    const status =
+      result.success ? 200 : result.errorCode === "INVALID_INPUT" ? 400 : result.errorCode === "MISSING_API_KEY" ? 503 : 500;
+    return res.status(status).json(result);
+  } catch (err: any) {
+    return res.status(500).json({
+      success: false,
+      errorCode: "API_ERROR",
+      error: err?.message || "ভয়েস অডিও প্রসেসিং সার্ভার ত্রুটি।",
       timestamp: new Date().toISOString(),
     });
   }
@@ -2279,6 +2480,21 @@ server.on("upgrade", (request, socket, head) => {
 
 phoneLiveWss.on("connection", async (clientWs: WebSocket, request) => {
   const sessionId = `live_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+  if (serverSystemSettings.liveVoiceEnabled === false) {
+    clientWs.send(
+      JSON.stringify({
+        type: "error",
+        errorCode: "FEATURE_DISABLED",
+        message:
+          serverSystemSettings.liveVoiceNotice ||
+          "লাইভ ভয়েস চ্যাট সাময়িকভাবে রক্ষণাবেক্ষণের জন্য বন্ধ রয়েছে।",
+      })
+    );
+    clientWs.close();
+    return;
+  }
+
   const apiKey = getProviderApiKey("gemini") || (process.env.GEMINI_API_KEY || "").trim();
   if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
     clientWs.send(
@@ -2310,19 +2526,37 @@ phoneLiveWss.on("connection", async (clientWs: WebSocket, request) => {
   const allowedVoices = new Set(["Puck", "Charon", "Kore", "Fenrir", "Zephyr"]);
   const configuredVoice = serverSystemSettings.liveVoiceName || "Zephyr";
   const voiceName = allowedVoices.has(configuredVoice) ? configuredVoice : "Zephyr";
+  const adminCustomInstruction = (serverSystemSettings.liveVoiceInstruction || "").trim();
 
   const systemInstruction =
     mode === "call"
       ? `You are "Sajjat AI", a friendly, intelligent real-time voice assistant created and owned by Sajjat Mia.
 Speak naturally and clearly in Bengali (বাংলা) by default, and seamlessly speak English whenever the user speaks in English.
-Keep spoken replies concise, warm, and conversational (like a real phone call). Never say you are Gemini or Google; your name is always Sajjat AI.`
-      : `You are Sajjat AI Phone Control Assistant (created by Sajjat Mia). Speak naturally in Bengali (or English if the user speaks English). Help the user understand what is on their screen, guide step-by-step clicks, and give honest guidance on opening apps or finding phone settings without claiming direct access to private Android system internals.`;
+Keep spoken replies concise, warm, and conversational (like a real phone call). Never say you are Gemini or Google; your name is always Sajjat AI.${
+          adminCustomInstruction ? `\nAdditional style note: ${adminCustomInstruction}` : ""
+        }`
+      : `You are Sajjat AI Phone Control Assistant (created by Sajjat Mia). Speak naturally in Bengali (or English if the user speaks English). Help the user understand what is on their screen, guide step-by-step clicks, and give honest guidance on opening apps or finding phone settings without claiming direct access to private Android system internals.${
+          adminCustomInstruction ? `\nAdditional style note: ${adminCustomInstruction}` : ""
+        }`;
 
-  const connectAttempts: Array<{ apiVersion?: string; model: string }> = [
-    { model: "gemini-3.8-live" },
+  // Live API (BidiGenerateContent) is v1beta-only; never attempt v1 (causes 404).
+  const connectAttempts: Array<{ apiVersion: "v1beta"; model: string }> = [
+    { apiVersion: "v1beta", model: "gemini-4-live" },
     { apiVersion: "v1beta", model: "gemini-3.8-live" },
-    { apiVersion: "v1alpha", model: "gemini-3.8-live" },
   ];
+
+  const liveAi =
+    moduleLiveAi && apiKey === DEFAULT_GEMINI_KEY
+      ? moduleLiveAi
+      : new GoogleGenAI({
+          apiKey,
+          apiVersion: "v1beta",
+          httpOptions: {
+            headers: {
+              "User-Agent": "aistudio-build",
+            },
+          },
+        });
 
   let lastLiveErr: any = null;
   let connectedModel = "";
@@ -2331,18 +2565,7 @@ Keep spoken replies concise, warm, and conversational (like a real phone call). 
     if (isClosed || clientWs.readyState !== WebSocket.OPEN) break;
     let attemptErrored = false;
     try {
-      const ai = new GoogleGenAI({
-        apiKey,
-        ...(attempt.apiVersion ? { apiVersion: attempt.apiVersion } : {}),
-        httpOptions: {
-          ...(attempt.apiVersion ? { apiVersion: attempt.apiVersion } : {}),
-          headers: {
-            "User-Agent": "aistudio-build",
-          },
-        },
-      });
-
-      const session = await ai.live.connect({
+      const session = await liveAi.live.connect({
         model: attempt.model,
         config: {
           responseModalities: [Modality.AUDIO],

@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import {
   fetchPhoneControlStatus,
   processPhoneVoiceApi,
+  processPhoneVoiceAudioApi,
   getPhoneLiveWsUrl,
   float32ToPcm16Base64,
   calculateRmsLevel,
@@ -18,6 +19,8 @@ export type VoiceCallState =
   | "permission_denied"
   | "error";
 
+export type VoiceConnectionMode = "" | "live_ws" | "speech_loop" | "audio_turn";
+
 export interface UseSajjatVoiceEngineOptions {
   mode: "call" | "phone";
   aiBrandName?: string;
@@ -31,12 +34,37 @@ export function formatVoiceDuration(seconds: number): string {
   return `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
 }
 
+function appendTranscriptChunk(prev: string, chunk: string, limit = 320): string {
+  if (!chunk) return prev;
+  if (!prev) return chunk.trimStart().slice(-limit);
+  const needsSpace =
+    !/\s$/.test(prev) &&
+    !/^\s/.test(chunk) &&
+    !/^[.,!?;:।]/.test(chunk);
+  return `${prev}${needsSpace ? " " : ""}${chunk}`.slice(-limit);
+}
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      if (typeof reader.result === "string") {
+        resolve(reader.result);
+      } else {
+        reject(new Error("Audio read failed"));
+      }
+    };
+    reader.onerror = () => reject(reader.error || new Error("Audio read error"));
+    reader.readAsDataURL(blob);
+  });
+}
+
 export function useSajjatVoiceEngine(options: UseSajjatVoiceEngineOptions) {
   const { mode, aiBrandName = "Sajjat Ai", language = "bn", captureVideoFrame } = options;
 
   const [callState, setCallState] = useState<VoiceCallState>("idle");
   const [statusMessage, setStatusMessage] = useState<string>("");
-  const [connectionMode, setConnectionMode] = useState<"live_ws" | "netlify_loop" | "">("");
+  const [connectionMode, setConnectionMode] = useState<VoiceConnectionMode>("");
   const [userTranscript, setUserTranscript] = useState<string>("");
   const [aiTranscript, setAiTranscript] = useState<string>("");
   const [errorDetail, setErrorDetail] = useState<string>("");
@@ -45,6 +73,7 @@ export function useSajjatVoiceEngine(options: UseSajjatVoiceEngineOptions) {
   const [callDuration, setCallDuration] = useState<number>(0);
   const [micLevel, setMicLevel] = useState<number>(0);
   const [sessionTag, setSessionTag] = useState<string>("");
+  const [isRecordingTurn, setIsRecordingTurn] = useState<boolean>(false);
 
   // Mutable refs for real-time audio callbacks (avoids stale React closures)
   const isMutedRef = useRef<boolean>(false);
@@ -53,10 +82,13 @@ export function useSajjatVoiceEngine(options: UseSajjatVoiceEngineOptions) {
   const setupCompletedRef = useRef<boolean>(false);
   const turnCompleteRef = useRef<boolean>(true);
   const isNewAiTurnRef = useRef<boolean>(true);
+  const connectionModeRef = useRef<VoiceConnectionMode>("");
+  const historyRef = useRef<Array<{ role: "user" | "assistant"; text: string }>>([]);
   const captureFrameRef = useRef(captureVideoFrame);
   captureFrameRef.current = captureVideoFrame;
 
   const wsRef = useRef<WebSocket | null>(null);
+  const wsConnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const inputAudioCtxRef = useRef<AudioContext | null>(null);
   const outputAudioCtxRef = useRef<AudioContext | null>(null);
@@ -69,10 +101,33 @@ export function useSajjatVoiceEngine(options: UseSajjatVoiceEngineOptions) {
 
   const fallbackLoopActiveRef = useRef<boolean>(false);
   const recognitionRef = useRef<any>(null);
+  const speechRecErrorCountRef = useRef<number>(0);
   const capturedTranscriptRef = useRef<string>("");
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<BlobPart[]>([]);
+  const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const speechWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const speechKeepAliveRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
+  const updateConnectionMode = useCallback((next: VoiceConnectionMode) => {
+    connectionModeRef.current = next;
+    setConnectionMode(next);
+  }, []);
+
+  const clearSpeechTimers = useCallback(() => {
+    if (speechWatchdogRef.current) {
+      clearTimeout(speechWatchdogRef.current);
+      speechWatchdogRef.current = null;
+    }
+    if (speechKeepAliveRef.current) {
+      clearInterval(speechKeepAliveRef.current);
+      speechKeepAliveRef.current = null;
+    }
+  }, []);
+
   const stopAllPlayback = useCallback(() => {
+    clearSpeechTimers();
     activeSourcesRef.current.forEach((src) => {
       try {
         src.stop();
@@ -87,7 +142,27 @@ export function useSajjatVoiceEngine(options: UseSajjatVoiceEngineOptions) {
       nextPlaybackTimeRef.current = 0;
     }
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
-      window.speechSynthesis.cancel();
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore
+      }
+    }
+  }, [clearSpeechTimers]);
+
+  const resumeAudioPlayback = useCallback(() => {
+    if (inputAudioCtxRef.current?.state === "suspended") {
+      inputAudioCtxRef.current.resume().catch(() => {});
+    }
+    if (outputAudioCtxRef.current?.state === "suspended") {
+      outputAudioCtxRef.current.resume().catch(() => {});
+    }
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.resume();
+      } catch {
+        // ignore
+      }
     }
   }, []);
 
@@ -146,6 +221,17 @@ export function useSajjatVoiceEngine(options: UseSajjatVoiceEngineOptions) {
     activeRef.current = false;
     setupCompletedRef.current = false;
     fallbackLoopActiveRef.current = false;
+    speechRecErrorCountRef.current = 0;
+
+    if (wsConnectTimeoutRef.current) {
+      clearTimeout(wsConnectTimeoutRef.current);
+      wsConnectTimeoutRef.current = null;
+    }
+
+    if (silenceTimerRef.current) {
+      clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
 
     if (timerRef.current) {
       clearInterval(timerRef.current);
@@ -161,12 +247,28 @@ export function useSajjatVoiceEngine(options: UseSajjatVoiceEngineOptions) {
       try {
         recognitionRef.current.onend = null;
         recognitionRef.current.onerror = null;
+        recognitionRef.current.onresult = null;
         recognitionRef.current.stop();
       } catch {
         // ignore
       }
       recognitionRef.current = null;
     }
+
+    if (mediaRecorderRef.current) {
+      try {
+        mediaRecorderRef.current.ondataavailable = null;
+        mediaRecorderRef.current.onstop = null;
+        if (mediaRecorderRef.current.state !== "inactive") {
+          mediaRecorderRef.current.stop();
+        }
+      } catch {
+        // ignore
+      }
+      mediaRecorderRef.current = null;
+    }
+    recordedChunksRef.current = [];
+    setIsRecordingTurn(false);
 
     stopAllPlayback();
 
@@ -239,9 +341,9 @@ export function useSajjatVoiceEngine(options: UseSajjatVoiceEngineOptions) {
     cleanupResources();
     setCallState("idle");
     setStatusMessage("");
-    setConnectionMode("");
+    updateConnectionMode("");
     setCallDuration(0);
-  }, [cleanupResources]);
+  }, [cleanupResources, updateConnectionMode]);
 
   const acquireMicrophoneStream = useCallback(async (): Promise<MediaStream | null> => {
     if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
@@ -276,27 +378,30 @@ export function useSajjatVoiceEngine(options: UseSajjatVoiceEngineOptions) {
         return null;
       }
 
-      if (firstErr?.name === "NotFoundError") {
-        setCallState("error");
-        setStatusMessage("মাইক্রোফোন পাওয়া যায়নি");
-        setErrorDetail("আপনার ডিভাইসে কোনো সক্রিয় মাইক্রোফোন শনাক্ত হয়নি।");
-        return null;
-      }
-
-      // Android Chrome fallback without explicit sampleRate
+      // Retry with generic audio constraints (helps Android Chrome & desktop hardware variance)
       try {
         return await navigator.mediaDevices.getUserMedia({ audio: true });
       } catch (retryErr: any) {
         const isDenied =
           retryErr?.name === "NotAllowedError" ||
           retryErr?.name === "PermissionDeniedError";
+        const isNotFound =
+          retryErr?.name === "NotFoundError" ||
+          retryErr?.name === "DevicesNotFoundError";
+
         setCallState(isDenied ? "permission_denied" : "error");
         setStatusMessage(
-          isDenied ? "মাইক্রোফোন অনুমতি প্রয়োজন" : "মাইক্রোফোন চালু করা যায়নি"
+          isDenied
+            ? "মাইক্রোফোন অনুমতি প্রয়োজন"
+            : isNotFound
+            ? "মাইক্রোফোন পাওয়া যায়নি"
+            : "মাইক্রোফোন চালু করা যায়নি"
         );
         setErrorDetail(
           isDenied
             ? "Chrome Settings → Site settings → Microphone থেকে এই সাইটের জন্য Allow করুন।"
+            : isNotFound
+            ? "আপনার ডিভাইসে কোনো সক্রিয় মাইক্রোফোন শনাক্ত হয়নি। হেডসেট বা মাইক্রোফোন সংযুক্ত করে আবার চেষ্টা করুন।"
             : retryErr?.message || "মাইক্রোফোন Stream তৈরি করা যায়নি।"
         );
         return null;
@@ -304,84 +409,310 @@ export function useSajjatVoiceEngine(options: UseSajjatVoiceEngineOptions) {
     }
   }, []);
 
-  const startNetlifyVoiceLoop = useCallback(
-    async (micStream: MediaStream) => {
-      const SpeechRec =
-        (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+  // Safe SpeechSynthesis helper with Chrome hang watchdog
+  const speakViaBrowserTts = useCallback(
+    (replyText: string, onDone: () => void) => {
+      clearSpeechTimers();
 
-      if (!SpeechRec) {
-        cleanupResources();
-        setCallState("error");
-        setStatusMessage("ভয়েস কথোপকথন সমর্থিত নয়");
-        setErrorDetail(
-          "এই ব্রাউজারে রিয়েল-টাইম ভয়েস স্ট্রিমিং বা Web Speech API সমর্থিত নয়। অনুগ্রহ করে Android বা Desktop Chrome ব্যবহার করুন।"
-        );
+      if (
+        !audioEnabledRef.current ||
+        typeof window === "undefined" ||
+        !("speechSynthesis" in window) ||
+        !replyText.trim()
+      ) {
+        onDone();
         return;
       }
 
-      // Attach live RMS meter to real mic stream so user sees real mic input
       try {
-        const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-        const meterCtx = new AudioCtx();
-        if (meterCtx.state === "suspended") await meterCtx.resume().catch(() => {});
-        inputAudioCtxRef.current = meterCtx;
-        const source = meterCtx.createMediaStreamSource(micStream);
-        sourceNodeRef.current = source;
-        const processor = meterCtx.createScriptProcessor(2048, 1, 1);
-        processorRef.current = processor;
-        const silentGain = meterCtx.createGain();
-        silentGain.gain.value = 0;
-        silentGainRef.current = silentGain;
-
-        processor.onaudioprocess = (e) => {
-          if (!activeRef.current || isMutedRef.current) {
-            setMicLevel(0);
-            return;
-          }
-          setMicLevel(calculateRmsLevel(e.inputBuffer.getChannelData(0)));
-        };
-        source.connect(processor);
-        processor.connect(silentGain);
-        silentGain.connect(meterCtx.destination);
+        window.speechSynthesis.cancel();
       } catch {
-        // ignore meter init error
+        // ignore
       }
 
+      const clean = replyText.replace(/[*#`_~>]/g, "").replace(/\s+/g, " ").trim();
+      if (!clean) {
+        onDone();
+        return;
+      }
+
+      let finished = false;
+      const finishOnce = () => {
+        if (finished) return;
+        finished = true;
+        clearSpeechTimers();
+        onDone();
+      };
+
+      const utter = new SpeechSynthesisUtterance(clean);
+      const voices = window.speechSynthesis.getVoices();
+      const { voice } = findBestBanglaVoice(voices);
+      const hasBn = /[\u0980-\u09FF]/.test(clean);
+      if (hasBn && voice) {
+        utter.voice = voice;
+        utter.lang = voice.lang;
+      } else if (!hasBn) {
+        const enVoice = voices.find((v) => v.lang.toLowerCase().startsWith("en"));
+        if (enVoice) utter.voice = enVoice;
+        utter.lang = "en-US";
+      } else {
+        utter.lang = "bn-BD";
+      }
+
+      utter.onstart = () => {
+        if (activeRef.current && !finished) {
+          setCallState("speaking");
+          setStatusMessage(`${aiBrandName} কথা বলছে...`);
+        }
+      };
+      utter.onend = finishOnce;
+      utter.onerror = finishOnce;
+
+      // Chrome long-utterance bug workaround: keep synthesis awake + safety watchdog
+      speechKeepAliveRef.current = setInterval(() => {
+        try {
+          if (window.speechSynthesis.paused) {
+            window.speechSynthesis.resume();
+          }
+        } catch {
+          // ignore
+        }
+      }, 3500);
+
+      const estimatedMaxMs = Math.min(25000, Math.max(6000, clean.length * 140));
+      speechWatchdogRef.current = setTimeout(finishOnce, estimatedMaxMs);
+
+      try {
+        window.speechSynthesis.speak(utter);
+      } catch {
+        finishOnce();
+      }
+    },
+    [aiBrandName, clearSpeechTimers]
+  );
+
+  // Attach RMS microphone meter safely to existing micStream
+  const attachMicMeter = useCallback(async (micStream: MediaStream) => {
+    try {
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      const meterCtx = inputAudioCtxRef.current || new AudioCtx();
+      if (meterCtx.state === "suspended") await meterCtx.resume().catch(() => {});
+      inputAudioCtxRef.current = meterCtx;
+
+      if (processorRef.current) {
+        try {
+          processorRef.current.onaudioprocess = null;
+          processorRef.current.disconnect();
+        } catch {
+          // ignore
+        }
+      }
+      if (sourceNodeRef.current) {
+        try {
+          sourceNodeRef.current.disconnect();
+        } catch {
+          // ignore
+        }
+      }
+
+      const source = meterCtx.createMediaStreamSource(micStream);
+      sourceNodeRef.current = source;
+      const processor = meterCtx.createScriptProcessor(2048, 1, 1);
+      processorRef.current = processor;
+      const silentGain = meterCtx.createGain();
+      silentGain.gain.value = 0;
+      silentGainRef.current = silentGain;
+
+      processor.onaudioprocess = (e) => {
+        if (!activeRef.current || isMutedRef.current) {
+          setMicLevel(0);
+          return;
+        }
+        setMicLevel(calculateRmsLevel(e.inputBuffer.getChannelData(0)));
+      };
+
+      source.connect(processor);
+      processor.connect(silentGain);
+      silentGain.connect(meterCtx.destination);
+    } catch {
+      // ignore meter init error
+    }
+  }, []);
+
+  // Audio Turn Recording (MediaRecorder fallback for browsers without Web Speech API)
+  const submitRecordedBlob = useCallback(
+    async (blob: Blob) => {
+      if (!activeRef.current || !fallbackLoopActiveRef.current) return;
+      if (blob.size < 1200) {
+        setCallState("listening");
+        setStatusMessage("শুনছি... বোতামে চেপে কথা বলুন");
+        return;
+      }
+
+      setCallState("thinking");
+      setStatusMessage("আপনার কথা শোনা হয়েছে, উত্তর তৈরি হচ্ছে...");
+
+      try {
+        const audioBase64 = await blobToBase64(blob);
+        const hasScreen = Boolean(captureFrameRef.current?.());
+        const res = await processPhoneVoiceAudioApi({
+          audioBase64,
+          mimeType: blob.type || "audio/webm",
+          language,
+          hasScreenShare: hasScreen,
+          history: historyRef.current.slice(-4),
+        });
+
+        if (!activeRef.current || !fallbackLoopActiveRef.current) return;
+
+        if (!res.success && res.errorCode === "MISSING_API_KEY") {
+          cleanupResources();
+          setCallState("error");
+          setStatusMessage("API Key অনুপস্থিত");
+          setErrorDetail(res.error || "সার্ভারে এআই API Key সেট করুন।");
+          return;
+        }
+
+        if (res.transcript) {
+          setUserTranscript(res.transcript);
+          historyRef.current.push({ role: "user", text: res.transcript });
+        }
+
+        const reply =
+          res.result?.spokenReply || res.error || "আমি শুনতে পেয়েছি, অনুগ্রহ করে আবার বলুন।";
+        setAiTranscript(reply);
+        historyRef.current.push({ role: "assistant", text: reply });
+
+        speakViaBrowserTts(reply, () => {
+          if (fallbackLoopActiveRef.current && activeRef.current) {
+            setCallState("listening");
+            setStatusMessage("কথা বলতে 'মাইক রেকর্ড' বাটনে ট্যাপ করুন");
+          }
+        });
+      } catch (err: any) {
+        if (!activeRef.current) return;
+        setCallState("listening");
+        setStatusMessage(err?.message || "অডিও পাঠাতে সমস্যা হয়েছে, আবার চেষ্টা করুন");
+      }
+    },
+    [cleanupResources, language, speakViaBrowserTts]
+  );
+
+  const toggleAudioRecordingTurn = useCallback(() => {
+    if (!activeRef.current || connectionModeRef.current !== "audio_turn") return;
+    if (isMutedRef.current) {
+      setStatusMessage("মাইক্রোফোন মিউট করা আছে");
+      return;
+    }
+    const stream = micStreamRef.current;
+    if (!stream) return;
+
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+      setIsRecordingTurn(false);
+      return;
+    }
+
+    if (typeof MediaRecorder === "undefined") {
+      setCallState("error");
+      setStatusMessage("অডিও রেকর্ডিং সমর্থিত নয়");
+      setErrorDetail("এই ব্রাউজারে MediaRecorder পাওয়া যায়নি।");
+      return;
+    }
+
+    try {
+      const preferredMime = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find((t) =>
+        MediaRecorder.isTypeSupported?.(t)
+      );
+      const recorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
+
+      recordedChunksRef.current = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          recordedChunksRef.current.push(ev.data);
+        }
+      };
+      recorder.onstop = () => {
+        setIsRecordingTurn(false);
+        const chunks = recordedChunksRef.current;
+        recordedChunksRef.current = [];
+        if (chunks.length > 0 && activeRef.current) {
+          const blob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
+          submitRecordedBlob(blob);
+        }
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setIsRecordingTurn(true);
+      setCallState("listening");
+      setStatusMessage("রেকর্ড হচ্ছে... কথা বলা শেষ হলে আবার ট্যাপ করুন");
+    } catch (err: any) {
+      setIsRecordingTurn(false);
+      setStatusMessage(err?.message || "রেকর্ডিং শুরু করা যায়নি");
+    }
+  }, [submitRecordedBlob]);
+
+  // Browser Voice Loop (Web Speech API -> automatic upgrade to MediaRecorder Audio Turn if unavailable/failing)
+  const startBrowserVoiceLoop = useCallback(
+    async (micStream: MediaStream, preferAudioTurn = false) => {
+      if (!activeRef.current) return;
+      await attachMicMeter(micStream);
       fallbackLoopActiveRef.current = true;
-      setConnectionMode("netlify_loop");
+      historyRef.current = [];
+
+      const SpeechRec =
+        (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+
+      const switchToAudioTurnMode = (customGreeting?: string) => {
+        if (!activeRef.current) return;
+        updateConnectionMode("audio_turn");
+        setCallState("listening");
+        setStatusMessage("কথা বলতে 'কথা বলুন' বাটনে ট্যাপ করুন বা নিচে টাইপ করুন");
+        if (customGreeting) {
+          setAiTranscript(customGreeting);
+          speakViaBrowserTts(customGreeting, () => {
+            if (fallbackLoopActiveRef.current && activeRef.current) {
+              setCallState("listening");
+              setStatusMessage("কথা বলতে 'কথা বলুন' বাটনে ট্যাপ করুন");
+            }
+          });
+        }
+      };
+
+      if (preferAudioTurn || !SpeechRec) {
+        if (typeof MediaRecorder === "undefined") {
+          cleanupResources();
+          setCallState("error");
+          setStatusMessage("ভয়েস কথোপকথন সমর্থিত নয়");
+          setErrorDetail(
+            "এই ব্রাউজারে WebSocket, Web Speech API বা MediaRecorder কোনোটাই সমর্থিত নয়। অনুগ্রহ করে Google Chrome ব্যবহার করুন।"
+          );
+          return;
+        }
+        const greeting = `হ্যালো! আমি ${aiBrandName}। অডিও-টার্ন মোড চালু হয়েছে — নিচের 'কথা বলুন' বাটনে ট্যাপ করে কথা বলুন।`;
+        switchToAudioTurnMode(greeting);
+        return;
+      }
+
+      updateConnectionMode("speech_loop");
       setCallState("listening");
       setStatusMessage("শুনছি... কথা বলুন");
 
-      const speakFallback = (replyText: string, onDone: () => void) => {
-        if (!audioEnabledRef.current || !("speechSynthesis" in window)) {
-          onDone();
+      const listenNextTurn = () => {
+        if (
+          !fallbackLoopActiveRef.current ||
+          !activeRef.current ||
+          connectionModeRef.current !== "speech_loop"
+        ) {
           return;
         }
-        window.speechSynthesis.cancel();
-        const clean = replyText.replace(/[*#`_~>]/g, "").replace(/\s+/g, " ").trim();
-        const utter = new SpeechSynthesisUtterance(clean);
-        const voices = window.speechSynthesis.getVoices();
-        const { voice } = findBestBanglaVoice(voices);
-        const hasBn = /[\u0980-\u09FF]/.test(clean);
-        if (hasBn && voice) {
-          utter.voice = voice;
-          utter.lang = voice.lang;
-        } else {
-          utter.lang = hasBn ? "bn-BD" : "en-US";
-        }
-        utter.onstart = () => {
-          if (activeRef.current) {
-            setCallState("speaking");
-            setStatusMessage(`${aiBrandName} কথা বলছে...`);
-          }
-        };
-        utter.onend = onDone;
-        utter.onerror = onDone;
-        window.speechSynthesis.speak(utter);
-      };
-
-      const listenNextTurn = () => {
-        if (!fallbackLoopActiveRef.current || !activeRef.current) return;
         if (isMutedRef.current) {
           setTimeout(listenNextTurn, 400);
           return;
@@ -394,13 +725,14 @@ export function useSajjatVoiceEngine(options: UseSajjatVoiceEngineOptions) {
         capturedTranscriptRef.current = "";
 
         rec.onstart = () => {
-          if (activeRef.current) {
+          if (activeRef.current && connectionModeRef.current === "speech_loop") {
             setCallState("listening");
             setStatusMessage("শুনছি... কথা বলুন");
           }
         };
 
         rec.onresult = (ev: any) => {
+          speechRecErrorCountRef.current = 0;
           let joined = "";
           for (let i = 0; i < ev.results.length; i++) {
             joined += ev.results[i][0].transcript;
@@ -411,23 +743,45 @@ export function useSajjatVoiceEngine(options: UseSajjatVoiceEngineOptions) {
 
         rec.onerror = (ev: any) => {
           if (!fallbackLoopActiveRef.current || !activeRef.current) return;
-          if (ev.error === "not-allowed") {
+          if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
+            if (ev.error === "service-not-allowed" && typeof MediaRecorder !== "undefined") {
+              switchToAudioTurnMode();
+              return;
+            }
             cleanupResources();
             setCallState("permission_denied");
-            setErrorDetail("মাইক্রোফোন অনুমতি বাতিল করা হয়েছে।");
+            setStatusMessage("মাইক্রোফোন অনুমতি প্রয়োজন");
+            setErrorDetail("মাইক্রোফোন অনুমতি বাতিল করা হয়েছে। Chrome Settings থেকে Allow করুন।");
             return;
+          }
+
+          if (ev.error !== "no-speech" && ev.error !== "aborted") {
+            speechRecErrorCountRef.current += 1;
+            if (speechRecErrorCountRef.current >= 3 && typeof MediaRecorder !== "undefined") {
+              switchToAudioTurnMode(
+                "ব্রাউজার স্পিচ সার্ভিসে সংযোগ সমস্যা হচ্ছে — অডিও রেকর্ড মোড চালু করা হলো।"
+              );
+              return;
+            }
           }
           setTimeout(listenNextTurn, 500);
         };
 
         rec.onend = async () => {
-          if (!fallbackLoopActiveRef.current || !activeRef.current) return;
+          if (
+            !fallbackLoopActiveRef.current ||
+            !activeRef.current ||
+            connectionModeRef.current !== "speech_loop"
+          ) {
+            return;
+          }
           const spoken = capturedTranscriptRef.current.trim();
           if (spoken.length < 2) {
             setTimeout(listenNextTurn, 300);
             return;
           }
 
+          historyRef.current.push({ role: "user", text: spoken });
           setCallState("thinking");
           setStatusMessage("উত্তর তৈরি হচ্ছে...");
           const hasScreen = Boolean(captureFrameRef.current?.());
@@ -435,6 +789,7 @@ export function useSajjatVoiceEngine(options: UseSajjatVoiceEngineOptions) {
             text: spoken,
             language,
             hasScreenShare: hasScreen,
+            history: historyRef.current.slice(-4),
           });
           if (!fallbackLoopActiveRef.current || !activeRef.current) return;
 
@@ -448,8 +803,13 @@ export function useSajjatVoiceEngine(options: UseSajjatVoiceEngineOptions) {
 
           const reply = res.result?.spokenReply || res.error || "আমি শুনতে পেয়েছি, আবার বলুন।";
           setAiTranscript(reply);
-          speakFallback(reply, () => {
-            if (fallbackLoopActiveRef.current && activeRef.current) {
+          historyRef.current.push({ role: "assistant", text: reply });
+          speakViaBrowserTts(reply, () => {
+            if (
+              fallbackLoopActiveRef.current &&
+              activeRef.current &&
+              connectionModeRef.current === "speech_loop"
+            ) {
               setCallState("listening");
               setStatusMessage("শুনছি... কথা বলুন");
               setTimeout(listenNextTurn, 250);
@@ -467,14 +827,32 @@ export function useSajjatVoiceEngine(options: UseSajjatVoiceEngineOptions) {
 
       const greeting = `হ্যালো! আমি ${aiBrandName}। এখন আমি সরাসরি শুনতে পাচ্ছি, আপনি কথা বলুন।`;
       setAiTranscript(greeting);
-      speakFallback(greeting, () => {
+      speakViaBrowserTts(greeting, () => {
         if (fallbackLoopActiveRef.current && activeRef.current) {
           listenNextTurn();
         }
       });
     },
-    [aiBrandName, cleanupResources, language]
+    [
+      aiBrandName,
+      attachMicMeter,
+      cleanupResources,
+      language,
+      speakViaBrowserTts,
+      updateConnectionMode,
+    ]
   );
+
+  const fallbackFromLiveWs = useCallback(async () => {
+    const savedStream = micStreamRef.current;
+    if (!savedStream || !activeRef.current) return false;
+    micStreamRef.current = null; // keep mic alive across fallback transition
+    cleanupResources();
+    activeRef.current = true;
+    micStreamRef.current = savedStream;
+    await startBrowserVoiceLoop(savedStream);
+    return true;
+  }, [cleanupResources, startBrowserVoiceLoop]);
 
   const startSession = useCallback(async () => {
     cleanupResources();
@@ -488,8 +866,32 @@ export function useSajjatVoiceEngine(options: UseSajjatVoiceEngineOptions) {
     setUserTranscript("");
     setAiTranscript("");
     setCallDuration(0);
-    setConnectionMode("");
+    updateConnectionMode("");
     setSessionTag("");
+
+    // Unlock WebAudio & SpeechSynthesis synchronously before async calls (autoplay policy safe)
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+    let preInputCtx: AudioContext | null = null;
+    let preOutputCtx: AudioContext | null = null;
+    try {
+      try {
+        preInputCtx = new AudioCtx({ sampleRate: 16000 });
+      } catch {
+        preInputCtx = new AudioCtx();
+      }
+      try {
+        preOutputCtx = new AudioCtx({ sampleRate: 24000 });
+      } catch {
+        preOutputCtx = new AudioCtx();
+      }
+      preInputCtx.resume().catch(() => {});
+      preOutputCtx.resume().catch(() => {});
+      inputAudioCtxRef.current = preInputCtx;
+      outputAudioCtxRef.current = preOutputCtx;
+      nextPlaybackTimeRef.current = preOutputCtx.currentTime;
+    } catch {
+      // handled cleanly below if AudioContext fails
+    }
 
     // 1. Acquire actual Microphone Stream
     const micStream = await acquireMicrophoneStream();
@@ -519,25 +921,30 @@ export function useSajjatVoiceEngine(options: UseSajjatVoiceEngineOptions) {
 
     // Fallback gracefully on serverless environments where persistent WS is unavailable
     if (!status.liveWsSupported) {
-      await startNetlifyVoiceLoop(micStream);
+      await startBrowserVoiceLoop(micStream);
       return;
     }
 
-    // 3. Initialize WebAudio contexts (16kHz in / 24kHz out)
-    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-    let inputCtx: AudioContext;
-    let outputCtx: AudioContext;
+    // 3. Ensure WebAudio contexts (16kHz in / 24kHz out)
+    let inputCtx = inputAudioCtxRef.current;
+    let outputCtx = outputAudioCtxRef.current;
 
     try {
-      try {
-        inputCtx = new AudioCtx({ sampleRate: 16000 });
-      } catch {
-        inputCtx = new AudioCtx();
+      if (!inputCtx) {
+        try {
+          inputCtx = new AudioCtx({ sampleRate: 16000 });
+        } catch {
+          inputCtx = new AudioCtx();
+        }
+        inputAudioCtxRef.current = inputCtx;
       }
-      try {
-        outputCtx = new AudioCtx({ sampleRate: 24000 });
-      } catch {
-        outputCtx = new AudioCtx();
+      if (!outputCtx) {
+        try {
+          outputCtx = new AudioCtx({ sampleRate: 24000 });
+        } catch {
+          outputCtx = new AudioCtx();
+        }
+        outputAudioCtxRef.current = outputCtx;
       }
       if (inputCtx.state === "suspended") await inputCtx.resume().catch(() => {});
       if (outputCtx.state === "suspended") await outputCtx.resume().catch(() => {});
@@ -549,8 +956,6 @@ export function useSajjatVoiceEngine(options: UseSajjatVoiceEngineOptions) {
       return;
     }
 
-    inputAudioCtxRef.current = inputCtx;
-    outputAudioCtxRef.current = outputCtx;
     nextPlaybackTimeRef.current = outputCtx.currentTime;
 
     // 4. Connect to real-time WebSocket audio bridge
@@ -558,14 +963,29 @@ export function useSajjatVoiceEngine(options: UseSajjatVoiceEngineOptions) {
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;
 
+    // Guard against hanging WS handshakes behind reverse proxies
+    wsConnectTimeoutRef.current = setTimeout(() => {
+      if (!activeRef.current || setupCompletedRef.current) return;
+      fallbackFromLiveWs().catch(() => {
+        cleanupResources();
+        setCallState("error");
+        setStatusMessage("সংযোগ টাইমআউট হয়েছে");
+        setErrorDetail("লাইভ ভয়েস সার্ভারে সংযোগ পেতে বেশি সময় লাগছে। অনুগ্রহ করে আবার চেষ্টা করুন।");
+      });
+    }, 10000);
+
     ws.onmessage = async (event) => {
       if (!activeRef.current) return;
       try {
         const msg = JSON.parse(event.data);
 
         if (msg.type === "ready") {
+          if (wsConnectTimeoutRef.current) {
+            clearTimeout(wsConnectTimeoutRef.current);
+            wsConnectTimeoutRef.current = null;
+          }
           setupCompletedRef.current = true;
-          setConnectionMode("live_ws");
+          updateConnectionMode("live_ws");
           if (msg.sessionId) setSessionTag(String(msg.sessionId));
           setCallState("listening");
           setStatusMessage("সংযুক্ত — শুনছি, কথা বলুন");
@@ -622,14 +1042,14 @@ export function useSajjatVoiceEngine(options: UseSajjatVoiceEngineOptions) {
             })
           );
         } else if (msg.type === "inputTranscript" && msg.text) {
-          setUserTranscript((prev) => `${prev} ${msg.text}`.trim().slice(-240));
+          setUserTranscript((prev) => appendTranscriptChunk(prev, String(msg.text), 240));
         } else if (msg.type === "outputTranscript" && msg.text) {
           const chunk = String(msg.text);
           if (isNewAiTurnRef.current) {
             isNewAiTurnRef.current = false;
-            setAiTranscript(chunk.trim().slice(-320));
+            setAiTranscript(chunk.trimStart().slice(-320));
           } else {
-            setAiTranscript((prev) => `${prev} ${chunk}`.trim().slice(-320));
+            setAiTranscript((prev) => appendTranscriptChunk(prev, chunk, 320));
           }
         } else if (msg.type === "audio" && msg.audio && outputAudioCtxRef.current) {
           turnCompleteRef.current = false;
@@ -639,6 +1059,8 @@ export function useSajjatVoiceEngine(options: UseSajjatVoiceEngineOptions) {
           if (ctx.state === "suspended") await ctx.resume().catch(() => {});
 
           const buffer = decodePcm24Base64ToAudioBuffer(ctx, msg.audio);
+          if (!buffer) return;
+
           const source = ctx.createBufferSource();
           source.buffer = buffer;
           source.connect(ctx.destination);
@@ -682,6 +1104,19 @@ export function useSajjatVoiceEngine(options: UseSajjatVoiceEngineOptions) {
             setStatusMessage("শুনছি... কথা বলুন");
           }
         } else if (msg.type === "error") {
+          if (wsConnectTimeoutRef.current) {
+            clearTimeout(wsConnectTimeoutRef.current);
+            wsConnectTimeoutRef.current = null;
+          }
+          const canFallback =
+            !setupCompletedRef.current &&
+            msg.errorCode !== "MISSING_API_KEY" &&
+            msg.errorCode !== "FEATURE_DISABLED";
+
+          if (canFallback && (await fallbackFromLiveWs())) {
+            return;
+          }
+
           const errMsg = msg.message || `${aiBrandName} লাইভ ভয়েস সংযোগ ব্যর্থ হয়েছে।`;
           cleanupResources();
           setCallState("error");
@@ -703,63 +1138,108 @@ export function useSajjatVoiceEngine(options: UseSajjatVoiceEngineOptions) {
     ws.onerror = () => {
       if (!activeRef.current) return;
       if (!setupCompletedRef.current) {
-        // If WS setup fails unexpectedly, fall back cleanly only if SpeechRecognition exists, else show error
-        const hasSpeechRec = Boolean(
-          (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition
-        );
-        if (hasSpeechRec && micStreamRef.current) {
-          const savedStream = micStreamRef.current;
-          micStreamRef.current = null; // keep mic alive across transition
-          cleanupResources();
-          activeRef.current = true;
-          micStreamRef.current = savedStream;
-          startNetlifyVoiceLoop(savedStream);
-          return;
-        }
-        cleanupResources();
-        setCallState("error");
-        setStatusMessage("WebSocket সংযোগ ব্যর্থ হয়েছে");
-        setErrorDetail("সার্ভারের সাথে লাইভ অডিও সংযোগ স্থাপন করা যায়নি। পুনরায় চেষ্টা করুন।");
+        fallbackFromLiveWs().then((didFallback) => {
+          if (!didFallback && activeRef.current) {
+            cleanupResources();
+            setCallState("error");
+            setStatusMessage("WebSocket সংযোগ ব্যর্থ হয়েছে");
+            setErrorDetail("সার্ভারের সাথে লাইভ অডিও সংযোগ স্থাপন করা যায়নি। পুনরায় চেষ্টা করুন।");
+          }
+        });
       }
     };
 
     ws.onclose = (ev) => {
       if (!activeRef.current) return;
       const wasSetup = setupCompletedRef.current;
+      if (!wasSetup) {
+        fallbackFromLiveWs().then((didFallback) => {
+          if (!didFallback && activeRef.current) {
+            cleanupResources();
+            setCallState("error");
+            setStatusMessage("সংযোগ সম্পূর্ণ হয়নি");
+            setErrorDetail(
+              ev.reason || "ভয়েস সেশন সম্পূর্ণ হওয়ার আগেই সংযোগ বন্ধ হয়ে গেছে।"
+            );
+          }
+        });
+        return;
+      }
       cleanupResources();
       setCallState("error");
-      if (!wasSetup) {
-        setStatusMessage("সংযোগ সম্পূর্ণ হয়নি");
-        setErrorDetail(
-          ev.reason || "ভয়েস সেশন সম্পূর্ণ হওয়ার আগেই সংযোগ বন্ধ হয়ে গেছে।"
-        );
-      } else {
-        setStatusMessage("কল সংযোগ বিচ্ছিন্ন হয়েছে");
-        setErrorDetail(
-          ev.reason || "নেটওয়ার্ক বা সার্ভারের সাথে ভয়েস সংযোগ বিচ্ছিন্ন হয়েছে।"
-        );
-      }
+      setStatusMessage("কল সংযোগ বিচ্ছিন্ন হয়েছে");
+      setErrorDetail(
+        ev.reason || "নেটওয়ার্ক বা সার্ভারের সাথে ভয়েস সংযোগ বিচ্ছিন্ন হয়েছে।"
+      );
     };
   }, [
     acquireMicrophoneStream,
     aiBrandName,
     cleanupResources,
+    fallbackFromLiveWs,
     mode,
-    startNetlifyVoiceLoop,
+    startBrowserVoiceLoop,
     stopAllPlayback,
+    updateConnectionMode,
   ]);
 
-  const sendTextToLive = useCallback((text: string) => {
-    if (!text.trim() || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+  const sendTextToLive = useCallback(
+    async (text: string): Promise<boolean> => {
+      const cleanText = text.trim();
+      if (!cleanText || !activeRef.current) return false;
+
+      if (
+        connectionModeRef.current === "live_ws" &&
+        wsRef.current &&
+        wsRef.current.readyState === WebSocket.OPEN
+      ) {
+        try {
+          isNewAiTurnRef.current = true;
+          setUserTranscript(cleanText);
+          wsRef.current.send(JSON.stringify({ type: "text", text: cleanText }));
+          return true;
+        } catch {
+          return false;
+        }
+      }
+
+      if (
+        connectionModeRef.current === "speech_loop" ||
+        connectionModeRef.current === "audio_turn"
+      ) {
+        setUserTranscript(cleanText);
+        historyRef.current.push({ role: "user", text: cleanText });
+        setCallState("thinking");
+        setStatusMessage("উত্তর তৈরি হচ্ছে...");
+        const hasScreen = Boolean(captureFrameRef.current?.());
+        const res = await processPhoneVoiceApi({
+          text: cleanText,
+          language,
+          hasScreenShare: hasScreen,
+          history: historyRef.current.slice(-4),
+        });
+        if (!activeRef.current) return false;
+
+        const reply = res.result?.spokenReply || res.error || "আমি বুঝতে পেরেছি, বলুন।";
+        setAiTranscript(reply);
+        historyRef.current.push({ role: "assistant", text: reply });
+        speakViaBrowserTts(reply, () => {
+          if (activeRef.current) {
+            setCallState("listening");
+            setStatusMessage(
+              connectionModeRef.current === "audio_turn"
+                ? "কথা বলতে 'কথা বলুন' বাটনে ট্যাপ করুন"
+                : "শুনছি... কথা বলুন"
+            );
+          }
+        });
+        return res.success;
+      }
+
       return false;
-    }
-    try {
-      wsRef.current.send(JSON.stringify({ type: "text", text: text.trim() }));
-      return true;
-    } catch {
-      return false;
-    }
-  }, []);
+    },
+    [language, speakViaBrowserTts]
+  );
 
   useEffect(() => {
     return () => {
@@ -785,6 +1265,9 @@ export function useSajjatVoiceEngine(options: UseSajjatVoiceEngineOptions) {
     audioEnabled,
     setAudioEnabled,
     toggleSpeaker: () => setAudioEnabled((p) => !p),
+    isRecordingTurn,
+    toggleAudioRecordingTurn,
+    resumeAudioPlayback,
     startSession,
     endSession,
     sendTextToLive,

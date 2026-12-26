@@ -2,6 +2,7 @@ import {
   getPhoneControlStatus,
   analyzeScreenWithGemini,
   processPhoneVoiceCommand,
+  processPhoneVoiceAudioCommand,
 } from "../../server/phoneControlService";
 
 const CORS_HEADERS: Record<string, string> = {
@@ -59,6 +60,20 @@ export default async (req: Request): Promise<Response> => {
         mimeType: body?.mimeType || "image/jpeg",
         question: body?.question || "",
         language: body?.language === "en" ? "en" : "bn",
+      });
+
+      const status =
+        result.success ? 200 : result.errorCode === "INVALID_INPUT" ? 400 : result.errorCode === "MISSING_API_KEY" ? 503 : 500;
+      return jsonResponse(result, status);
+    }
+
+    if (pathname.endsWith("/voice-audio") || action === "voice-audio") {
+      const result = await processPhoneVoiceAudioCommand({
+        audioBase64: body?.audioBase64 || "",
+        mimeType: body?.mimeType || "audio/webm",
+        language: body?.language === "en" ? "en" : "bn",
+        hasScreenShare: Boolean(body?.hasScreenShare),
+        history: Array.isArray(body?.history) ? body.history : [],
       });
 
       const status =

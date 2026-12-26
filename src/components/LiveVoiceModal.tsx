@@ -1,4 +1,4 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   PhoneOff,
   Mic,
@@ -10,6 +10,8 @@ import {
   X,
   AlertTriangle,
   Radio,
+  Keyboard,
+  Send,
 } from "lucide-react";
 import { GeminiModelId } from "../types";
 import { useSajjatVoiceEngine } from "../hooks/useSajjatVoiceEngine";
@@ -42,31 +44,66 @@ export const LiveVoiceModal: React.FC<LiveVoiceModalProps> = ({
     toggleMute,
     audioEnabled,
     toggleSpeaker,
+    isRecordingTurn,
+    toggleAudioRecordingTurn,
+    resumeAudioPlayback,
     startSession,
     endSession,
+    sendTextToLive,
   } = useSajjatVoiceEngine({
     mode: "call",
     aiBrandName,
     language: "bn",
   });
 
+  const [showTextBar, setShowTextBar] = useState(false);
+  const [quickText, setQuickText] = useState("");
+  const transcriptBoxRef = useRef<HTMLDivElement | null>(null);
+
   useEffect(() => {
     if (isOpen) {
       startSession();
     } else {
       endSession();
+      setShowTextBar(false);
+      setQuickText("");
     }
   }, [isOpen, startSession, endSession]);
+
+  useEffect(() => {
+    if (transcriptBoxRef.current) {
+      transcriptBoxRef.current.scrollTop = transcriptBoxRef.current.scrollHeight;
+    }
+  }, [userTranscript, aiTranscript]);
 
   const handleEndCall = () => {
     endSession();
     onClose();
   };
 
+  const handleQuickTextSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = quickText.trim();
+    if (!trimmed) return;
+    resumeAudioPlayback();
+    setQuickText("");
+    await sendTextToLive(trimmed);
+  };
+
   if (!isOpen) return null;
 
+  const modeLabel =
+    connectionMode === "speech_loop"
+      ? `${aiBrandName} Browser Voice`
+      : connectionMode === "audio_turn"
+      ? `${aiBrandName} Audio Turn`
+      : `${aiBrandName} Live Voice Call`;
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/90 backdrop-blur-xl animate-in fade-in duration-200">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/90 backdrop-blur-xl animate-in fade-in duration-200"
+      onPointerDown={resumeAudioPlayback}
+    >
       <div
         className="w-full max-w-md rounded-3xl bg-slate-900 border border-purple-500/30 shadow-2xl shadow-purple-950/50 p-6 flex flex-col items-center justify-between min-h-[520px] text-white relative overflow-hidden animate-in zoom-in-95 duration-150"
         onClick={(e) => e.stopPropagation()}
@@ -81,11 +118,7 @@ export const LiveVoiceModal: React.FC<LiveVoiceModalProps> = ({
             ) : (
               <AlertTriangle className="w-3.5 h-3.5 text-rose-400" />
             )}
-            <span className="text-xs font-semibold text-purple-300">
-              {connectionMode === "netlify_loop"
-                ? `${aiBrandName} Live Voice (Netlify)`
-                : `${aiBrandName} Live Voice Call`}
-            </span>
+            <span className="text-xs font-semibold text-purple-300">{modeLabel}</span>
           </div>
 
           <div className="text-xs font-mono tabular-nums px-2.5 py-1 rounded-full bg-slate-800 text-slate-300 border border-slate-700">
@@ -192,13 +225,40 @@ export const LiveVoiceModal: React.FC<LiveVoiceModalProps> = ({
             )}
           </div>
 
+          {/* MediaRecorder Audio-Turn Control (shown only when WS & SpeechRecognition are unavailable) */}
+          {isConnected && connectionMode === "audio_turn" && (
+            <button
+              type="button"
+              disabled={isMuted || callState === "thinking"}
+              onClick={() => {
+                resumeAudioPlayback();
+                toggleAudioRecordingTurn();
+              }}
+              className={`w-full min-h-[44px] px-4 py-2 rounded-2xl text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-40 ${
+                isRecordingTurn
+                  ? "bg-rose-600 hover:bg-rose-500 text-white animate-pulse"
+                  : "bg-indigo-600 hover:bg-indigo-500 text-white"
+              }`}
+            >
+              <Mic className="w-4 h-4" />
+              <span>
+                {isRecordingTurn
+                  ? "রেকর্ড বন্ধ করে AI-কে পাঠান"
+                  : "কথা বলতে ট্যাপ করুন (Voice Turn)"}
+              </span>
+            </button>
+          )}
+
           {/* Error / Permission Denied Panel OR Real-time Transcripts */}
           {callState === "error" || callState === "permission_denied" ? (
             <div className="w-full p-4 rounded-2xl bg-rose-950/40 border border-rose-500/40 text-xs space-y-3 text-left">
               <p className="text-rose-200 leading-relaxed">{errorDetail}</p>
               <button
                 type="button"
-                onClick={startSession}
+                onClick={() => {
+                  resumeAudioPlayback();
+                  startSession();
+                }}
                 className="w-full min-h-[44px] px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-semibold flex items-center justify-center gap-2 cursor-pointer"
               >
                 <RefreshCw className="w-4 h-4" />
@@ -206,7 +266,10 @@ export const LiveVoiceModal: React.FC<LiveVoiceModalProps> = ({
               </button>
             </div>
           ) : (
-            <div className="w-full max-h-36 overflow-y-auto px-4 py-3 rounded-2xl bg-slate-950/80 border border-slate-800 text-left text-xs leading-relaxed space-y-1.5">
+            <div
+              ref={transcriptBoxRef}
+              className="w-full max-h-36 overflow-y-auto px-4 py-3 rounded-2xl bg-slate-950/80 border border-slate-800 text-left text-xs leading-relaxed space-y-1.5"
+            >
               {userTranscript && (
                 <p className="text-purple-300 font-medium">আপনি: {userTranscript}</p>
               )}
@@ -226,14 +289,38 @@ export const LiveVoiceModal: React.FC<LiveVoiceModalProps> = ({
               )}
             </div>
           )}
+
+          {/* Optional Quick In-Call Text Bar */}
+          {showTextBar && isConnected && (
+            <form onSubmit={handleQuickTextSubmit} className="w-full flex items-center gap-2">
+              <input
+                type="text"
+                value={quickText}
+                onChange={(e) => setQuickText(e.target.value)}
+                placeholder="কথা না বলে লিখে জিজ্ঞাসা করুন..."
+                className="flex-1 min-h-[40px] px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-purple-500"
+              />
+              <button
+                type="submit"
+                disabled={!quickText.trim()}
+                className="min-h-[40px] px-3 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-500 disabled:opacity-40 text-white text-xs font-semibold flex items-center justify-center cursor-pointer"
+                aria-label="পাঠান"
+              >
+                <Send className="w-4 h-4" />
+              </button>
+            </form>
+          )}
         </div>
 
         {/* Bottom Call Controls */}
-        <div className="w-full flex items-center justify-center gap-4 z-10 pt-4 border-t border-slate-800/80">
+        <div className="w-full flex items-center justify-center gap-3 z-10 pt-4 border-t border-slate-800/80">
           {/* Mute Mic Button */}
           <button
             type="button"
-            onClick={toggleMute}
+            onClick={() => {
+              resumeAudioPlayback();
+              toggleMute();
+            }}
             disabled={!isConnected}
             className={`min-h-[48px] min-w-[48px] p-3.5 rounded-2xl border transition-all active:scale-95 cursor-pointer disabled:opacity-40 ${
               isMuted
@@ -260,7 +347,10 @@ export const LiveVoiceModal: React.FC<LiveVoiceModalProps> = ({
           {/* Speaker Sound Toggle */}
           <button
             type="button"
-            onClick={toggleSpeaker}
+            onClick={() => {
+              resumeAudioPlayback();
+              toggleSpeaker();
+            }}
             className={`min-h-[48px] min-w-[48px] p-3.5 rounded-2xl border transition-all active:scale-95 cursor-pointer ${
               !audioEnabled
                 ? "bg-amber-950/60 border-amber-500/40 text-amber-400"
@@ -270,6 +360,22 @@ export const LiveVoiceModal: React.FC<LiveVoiceModalProps> = ({
             aria-label={audioEnabled ? "স্পিকার মিউট করুন" : "স্পিকার চালু করুন"}
           >
             {audioEnabled ? <Volume2 className="w-5 h-5" /> : <VolumeX className="w-5 h-5" />}
+          </button>
+
+          {/* Optional Text Input Toggle */}
+          <button
+            type="button"
+            disabled={!isConnected}
+            onClick={() => setShowTextBar((p) => !p)}
+            className={`min-h-[48px] min-w-[48px] p-3.5 rounded-2xl border transition-all active:scale-95 cursor-pointer disabled:opacity-40 ${
+              showTextBar
+                ? "bg-purple-600/25 border-purple-500/50 text-purple-300"
+                : "bg-slate-800 border-slate-700 text-slate-300 hover:text-white"
+            }`}
+            title="লিখে প্রশ্ন করুন"
+            aria-label="লিখে প্রশ্ন করুন"
+          >
+            <Keyboard className="w-5 h-5" />
           </button>
         </div>
       </div>

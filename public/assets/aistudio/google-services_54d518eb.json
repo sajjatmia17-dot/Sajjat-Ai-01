@@ -1,0 +1,40 @@
+{
+  "project_info": {
+    "project_number": "1008057291184",
+    "firebase_url": "https://sajjat-ai-4b5ef-default-rtdb.firebaseio.com",
+    "project_id": "sajjat-ai-4b5ef",
+    "storage_bucket": "sajjat-ai-4b5ef.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:1008057291184:android:61a059bce07821f3a38675",
+        "android_client_info": {
+          "package_name": "com.sajjat.ai"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "1008057291184-ii4idrfd74ut84ovrol8sgqcadtfumst.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAfxnZRn-AWyb9FQW8q65JcuWDfR0luzEk"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "1008057291184-ii4idrfd74ut84ovrol8sgqcadtfumst.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

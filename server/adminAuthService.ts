@@ -8,50 +8,94 @@ const FIREBASE_PROJECT_ID = "sajjat-ai-4b5ef";
 const GOOGLE_CERTS_URL =
   "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com";
 const PASSCODE_FILE = path.join(process.cwd(), ".sajjat-admin-passcode.json");
-const DEFAULT_ADMIN_PANEL_PASSCODE = (process.env.ADMIN_PANEL_PASSCODE || "1711").trim();
 
-function hashPasscode(passcode: string, salt: string): Buffer {
+interface StoredPasscodeRecord {
+  algo: "scrypt" | "sha256-legacy";
+  salt: string;
+  hashHex: string;
+}
+
+function hashPasscodeScrypt(passcode: string, salt: string): Buffer {
+  return crypto.scryptSync(passcode, salt, 64);
+}
+
+function hashPasscodeLegacySha256(passcode: string, salt: string): Buffer {
   return crypto.createHash("sha256").update(`${salt}:${passcode}`).digest();
 }
 
-function getStoredPasscodeRecord(): { salt: string; hashHex: string } {
+function getEnvPasscode(): string {
+  return (process.env.ADMIN_PANEL_PASSCODE || "").trim();
+}
+
+function getStoredPasscodeRecord(): StoredPasscodeRecord | null {
   try {
     if (fs.existsSync(PASSCODE_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(PASSCODE_FILE, "utf8"));
       if (parsed?.salt && parsed?.hashHex) {
-        return { salt: String(parsed.salt), hashHex: String(parsed.hashHex) };
+        return {
+          algo: parsed.algo === "scrypt" ? "scrypt" : "sha256-legacy",
+          salt: String(parsed.salt),
+          hashHex: String(parsed.hashHex),
+        };
       }
     }
   } catch {
-    // ignore read errors and fall back to env/default
+    // ignore read errors
   }
-  const salt = "sajjat-admin-gate-v1";
-  return {
-    salt,
-    hashHex: hashPasscode(DEFAULT_ADMIN_PANEL_PASSCODE, salt).toString("hex"),
-  };
+  return null;
 }
 
+export function isAdminPasscodeConfigured(): boolean {
+  return Boolean(getEnvPasscode() || getStoredPasscodeRecord());
+}
+
+/**
+ * Verifies the admin panel passcode purely against process.env.ADMIN_PANEL_PASSCODE
+ * (highest precedence) or the salted scrypt hash in .sajjat-admin-passcode.json.
+ * Zero hardcoded password literals exist in source code.
+ */
 export function verifyAdminPanelPasscode(inputPasscode: string): boolean {
   const candidate = String(inputPasscode || "").trim();
   if (!candidate) return false;
+
+  const envPasscode = getEnvPasscode();
+  if (envPasscode) {
+    const salt = "sajjat-env-passcode-v2";
+    const expectedBuf = hashPasscodeScrypt(envPasscode, salt);
+    const candidateBuf = hashPasscodeScrypt(candidate, salt);
+    return (
+      expectedBuf.length === candidateBuf.length &&
+      crypto.timingSafeEqual(expectedBuf, candidateBuf)
+    );
+  }
+
   const record = getStoredPasscodeRecord();
+  if (!record) return false;
+
   const expectedBuf = Buffer.from(record.hashHex, "hex");
-  const candidateBuf = hashPasscode(candidate, record.salt);
+  const candidateBuf =
+    record.algo === "scrypt"
+      ? hashPasscodeScrypt(candidate, record.salt)
+      : hashPasscodeLegacySha256(candidate, record.salt);
+
   if (expectedBuf.length !== candidateBuf.length) return false;
   return crypto.timingSafeEqual(expectedBuf, candidateBuf);
 }
 
 export function updateAdminPanelPasscode(newPasscode: string): void {
   const trimmed = String(newPasscode || "").trim();
-  if (trimmed.length < 4) {
-    throw new Error("পাসওয়ার্ড কমপক্ষে ৪ অক্ষরের হতে হবে।");
+  if (trimmed.length < 6) {
+    throw new Error("পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।");
   }
   const salt = crypto.randomBytes(16).toString("hex");
-  const hashHex = hashPasscode(trimmed, salt).toString("hex");
+  const hashHex = hashPasscodeScrypt(trimmed, salt).toString("hex");
   fs.writeFileSync(
     PASSCODE_FILE,
-    JSON.stringify({ salt, hashHex, updatedAt: new Date().toISOString() }, null, 2),
+    JSON.stringify(
+      { algo: "scrypt", salt, hashHex, updatedAt: new Date().toISOString() },
+      null,
+      2
+    ),
     "utf8"
   );
 }
@@ -85,7 +129,9 @@ let certsExpiresAt = 0;
 // In-memory audit trail (kept strictly on server; admin-only readable)
 const auditLogs: AdminAuditEntry[] = [];
 
-export function recordAdminAudit(entry: Omit<AdminAuditEntry, "id" | "timestamp">): AdminAuditEntry {
+export function recordAdminAudit(
+  entry: Omit<AdminAuditEntry, "id" | "timestamp">
+): AdminAuditEntry {
   const fullEntry: AdminAuditEntry = {
     id: `audit_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
     ...entry,
@@ -164,7 +210,6 @@ export async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedFi
   const certs = await fetchGooglePublicCerts();
   let certPem = certs[header.kid];
   if (!certPem) {
-    // Force refresh once in case of key rotation
     certsExpiresAt = 0;
     const refreshed = await fetchGooglePublicCerts();
     certPem = refreshed[header.kid];
@@ -247,7 +292,8 @@ export async function requireAdminMiddleware(
     });
     res.status(401).json({
       success: false,
-      error: "Access Denied: অ্যাডমিন অথেনটিকেশন টোকেন অনুপস্থিত। অনুগ্রহ করে অনুমোদিত অ্যাডমিন হিসেবে লগইন করুন।",
+      error:
+        "Access Denied: অ্যাডমিন অথেনটিকেশন টোকেন অনুপস্থিত। অনুগ্রহ করে অনুমোদিত অ্যাডমিন হিসেবে লগইন করুন।",
     });
     return;
   }
@@ -291,7 +337,9 @@ export async function requireAdminMiddleware(
   }
 }
 
-export async function verifyOptionalUserMiddleware(req: Request): Promise<VerifiedFirebaseUser | null> {
+export async function verifyOptionalUserMiddleware(
+  req: Request
+): Promise<VerifiedFirebaseUser | null> {
   const token = extractBearerToken(req);
   if (!token) return null;
   try {

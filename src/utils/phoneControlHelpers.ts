@@ -43,6 +43,10 @@ export interface VoiceCommandResponse {
   };
 }
 
+export interface VoiceAudioCommandResponse extends VoiceCommandResponse {
+  transcript?: string;
+}
+
 export interface LaunchableAppEntry {
   key: string;
   name: string;
@@ -411,7 +415,7 @@ export async function fetchPhoneControlStatus(): Promise<PhoneControlStatusRespo
     runtime: "unknown",
     liveWsSupported: false,
     model: "gemini-4-hydrogen",
-    liveModel: "gemini-3.8-live",
+    liveModel: "gemini-4-live",
     message: lastErr?.message || "ব্যাকএন্ড সার্ভারের সাথে সংযোগ স্থাপন করা যায়নি।",
     setupGuide: {
       envVarName: "GEMINI_API_KEY",
@@ -478,6 +482,42 @@ export async function processPhoneVoiceApi(params: {
       const contentType = res.headers.get("content-type") || "";
       if (contentType.includes("application/json")) {
         return (await res.json()) as VoiceCommandResponse;
+      }
+    } catch (err: any) {
+      lastError = err?.message || lastError;
+    }
+  }
+
+  return {
+    success: false,
+    errorCode: "API_ERROR",
+    error: lastError,
+  };
+}
+
+export async function processPhoneVoiceAudioApi(params: {
+  audioBase64: string;
+  mimeType?: string;
+  language?: "bn" | "en";
+  hasScreenShare?: boolean;
+  history?: Array<{ role: "user" | "assistant"; text: string }>;
+}): Promise<VoiceAudioCommandResponse> {
+  const endpoints = [
+    "/api/phone-control/voice-audio",
+    "/.netlify/functions/phone-control?action=voice-audio",
+  ];
+  let lastError = "ভয়েস অডিও প্রসেস করা যায়নি।";
+
+  for (const url of endpoints) {
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "voice-audio", ...params }),
+      });
+      const contentType = res.headers.get("content-type") || "";
+      if (contentType.includes("application/json")) {
+        return (await res.json()) as VoiceAudioCommandResponse;
       }
     } catch (err: any) {
       lastError = err?.message || lastError;
@@ -572,17 +612,29 @@ export function float32ToPcm16Base64(input: Float32Array, inputSampleRate = 1600
 export function decodePcm24Base64ToAudioBuffer(
   ctx: AudioContext,
   base64: string
-): AudioBuffer {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
+): AudioBuffer | null {
+  if (!base64 || typeof base64 !== "string") return null;
+  let binary = "";
+  try {
+    binary = atob(base64);
+  } catch {
+    return null;
+  }
+  const usableBytes = binary.length - (binary.length % 2);
+  const sampleCount = usableBytes / 2;
+  if (sampleCount <= 0) return null;
+
+  const bytes = new Uint8Array(usableBytes);
+  for (let i = 0; i < usableBytes; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
-  const pcm16 = new Int16Array(bytes.buffer);
-  const float32 = new Float32Array(pcm16.length);
-  for (let i = 0; i < pcm16.length; i++) {
-    float32[i] = pcm16[i] / 32768;
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, usableBytes);
+  const float32 = new Float32Array(sampleCount);
+  for (let i = 0; i < sampleCount; i++) {
+    float32[i] = view.getInt16(i * 2, true) / 32768;
   }
+
   const audioBuffer = ctx.createBuffer(1, float32.length, 24000);
   audioBuffer.getChannelData(0).set(float32);
   return audioBuffer;

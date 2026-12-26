@@ -1,0 +1,311 @@
+name: Secure Build Android APK & AAB
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      require_signed_release:
+        description: 'Fail if release signing secrets are missing'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-secure-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build_and_verify:
+    name: Build, Sign & Verify Integrity
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Verify google-services.json Present
+        run: |
+          if [ ! -f "app/google-services.json" ]; then
+            echo "::error::Missing app/google-services.json — cannot build Firebase-enabled Android app."
+            exit 1
+          fi
+          echo "app/google-services.json verified."
+
+      - name: Create Original Source Backup Archive
+        run: |
+          mkdir -p security-artifacts
+          tar -czf security-artifacts/source-backup.tar.gz \
+            --exclude='./node_modules' \
+            --exclude='./backups' \
+            --exclude='./security-artifacts' \
+            --exclude='./.git' \
+            --exclude='./app/build' \
+            --exclude='./.gradle' \
+            --exclude='./.env' \
+            --exclude='*.jks' \
+            --exclude='*.keystore' \
+            --exclude='*.p12' \
+            app build.gradle.kts settings.gradle.kts gradle.properties gradle \
+            .github/workflows/build_apk.yml .github/CODEOWNERS \
+            database.rules.json server server.ts scripts 2>/dev/null || true
+          sha256sum security-artifacts/source-backup.tar.gz > security-artifacts/source-backup.sha256
+          cat security-artifacts/source-backup.sha256
+
+      - name: Prepare Release Keystore & Extract SHA-256 Fingerprint
+        id: keystore
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+          SECRET_RELEASE_CERT_SHA256: ${{ secrets.RELEASE_CERT_SHA256 }}
+          EXPECTED_RESOURCES_ARSC_SHA256: ${{ secrets.EXPECTED_RESOURCES_ARSC_SHA256 }}
+          IS_TAG_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          INPUT_REQUIRE_SIGNING: ${{ inputs.require_signed_release }}
+        run: |
+          set -euo pipefail
+          REQUIRE_SIGNING="false"
+          if [ "$IS_TAG_RELEASE" = "true" ] || [ "$INPUT_REQUIRE_SIGNING" = "true" ]; then
+            REQUIRE_SIGNING="true"
+          fi
+          echo "REQUIRE_RELEASE_SIGNING=$REQUIRE_SIGNING" >> "$GITHUB_ENV"
+
+          if [ -n "${EXPECTED_RESOURCES_ARSC_SHA256:-}" ]; then
+            echo "EXPECTED_RESOURCES_ARSC_SHA256=$EXPECTED_RESOURCES_ARSC_SHA256" >> "$GITHUB_ENV"
+          fi
+
+          if [ -n "${RELEASE_KEYSTORE_BASE64:-}" ] && [ -n "${SIGNING_STORE_PASSWORD:-}" ] && [ -n "${SIGNING_KEY_ALIAS:-}" ] && [ -n "${SIGNING_KEY_PASSWORD:-}" ]; then
+            KEYSTORE_PATH="$RUNNER_TEMP/sajjat-release-signing.jks"
+            printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            chmod 600 "$KEYSTORE_PATH"
+            echo "SIGNING_STORE_FILE=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+            echo "HAS_SIGNING=true" >> "$GITHUB_OUTPUT"
+
+            # Extract SHA-256 certificate fingerprint automatically using keytool
+            CERT_FP=$(keytool -list -v -keystore "$KEYSTORE_PATH" -storepass "$SIGNING_STORE_PASSWORD" -alias "$SIGNING_KEY_ALIAS" 2>/dev/null \
+              | grep -m1 "SHA256:" | sed 's/.*SHA256:[[:space:]]*//' | tr -d ':' | tr '[:lower:]' '[:upper:]')
+
+            if [ -z "$CERT_FP" ]; then
+              echo "::error::Failed to extract SHA-256 fingerprint from release keystore."
+              exit 1
+            fi
+
+            if [ -n "${SECRET_RELEASE_CERT_SHA256:-}" ]; then
+              NORM_SECRET=$(printf '%s' "$SECRET_RELEASE_CERT_SHA256" | tr -d ':' | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
+              if [ "$NORM_SECRET" != "$CERT_FP" ]; then
+                echo "::error::Release keystore SHA-256 mismatch against RELEASE_CERT_SHA256 secret!"
+                exit 1
+              fi
+            fi
+
+            echo "RELEASE_CERT_SHA256=$CERT_FP" >> "$GITHUB_ENV"
+            echo "CERT_SHA256=$CERT_FP" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Release Signing Certificate Fingerprint"
+              echo "- **SHA-256**: \`$CERT_FP\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "HAS_SIGNING=false" >> "$GITHUB_OUTPUT"
+            echo "CERT_SHA256=CONFIGURE_IN_CI_OR_KEYSTORE" >> "$GITHUB_OUTPUT"
+            if [ "$REQUIRE_SIGNING" = "true" ]; then
+              echo "::error::Release signing secrets are required for tagged/signed release builds."
+              exit 1
+            fi
+            echo "::warning::Release signing secrets not configured yet — building unsigned release artifacts for audit only."
+          fi
+
+      - name: Run Release Build, Bundle & resources.arsc Integrity Verification
+        env:
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -x "./gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            GRADLE_CMD="./gradlew"
+          else
+            GRADLE_CMD="gradle"
+          fi
+          echo "Using Gradle runner: $GRADLE_CMD"
+          $GRADLE_CMD assembleRelease bundleRelease verifyAndBackupResourcesArsc --no-daemon --stacktrace
+
+      - name: Verify APK Signatures (apksigner) & Generate Security Manifest
+        env:
+          HAS_SIGNING: ${{ steps.keystore.outputs.HAS_SIGNING }}
+          CERT_SHA256: ${{ steps.keystore.outputs.CERT_SHA256 }}
+          GIT_SHA: ${{ github.sha }}
+          GIT_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          mkdir -p security-artifacts
+
+          # Locate latest Android build-tools apksigner
+          APKSIGNER=""
+          if [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME/build-tools" ]; then
+            LATEST_BT=$(ls -1 "$ANDROID_HOME/build-tools" | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_BT" ] && [ -x "$ANDROID_HOME/build-tools/$LATEST_BT/apksigner" ]; then
+              APKSIGNER="$ANDROID_HOME/build-tools/$LATEST_BT/apksigner"
+            fi
+          fi
+
+          SIGNED_VERIFIED="false"
+          if [ "$HAS_SIGNING" = "true" ]; then
+            if [ -z "$APKSIGNER" ]; then
+              echo "::error::apksigner not found in ANDROID_HOME/build-tools."
+              exit 1
+            fi
+            for apk in app/build/outputs/apk/release/*.apk; do
+              echo "Verifying APK signature: $apk"
+              "$APKSIGNER" verify --verbose --print-certs "$apk"
+            done
+            SIGNED_VERIFIED="true"
+          fi
+
+          # Generate SHA-256 checksums for built APKs, AABs, and resources.arsc backups
+          : > security-artifacts/SHA256SUMS.txt
+          for f in app/build/outputs/apk/release/*.apk app/build/outputs/bundle/release/*.aab app/build/security/backup/*; do
+            if [ -f "$f" ]; then
+              sha256sum "$f" >> security-artifacts/SHA256SUMS.txt
+            fi
+          done
+
+          # Copy resources.arsc manifest and backup files
+          if [ -f "app/build/security/resources_arsc_manifest.json" ]; then
+            cp app/build/security/resources_arsc_manifest.json security-artifacts/
+          fi
+          if [ -d "app/build/security/backup" ]; then
+            cp -r app/build/security/backup security-artifacts/resources-arsc-backup
+          fi
+
+          # Build unified JSON security manifest safely with Python
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, datetime
+
+          def sha256_file(path: pathlib.Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          apks = []
+          for p in sorted(pathlib.Path("app/build/outputs/apk/release").glob("*.apk")):
+              apks.append({"name": p.name, "sha256": sha256_file(p), "sizeBytes": p.stat().st_size})
+
+          aabs = []
+          for p in sorted(pathlib.Path("app/build/outputs/bundle/release").glob("*.aab")):
+              aabs.append({"name": p.name, "sha256": sha256_file(p), "sizeBytes": p.stat().st_size})
+
+          arsc_manifest = None
+          mp = pathlib.Path("app/build/security/resources_arsc_manifest.json")
+          if mp.exists():
+              arsc_manifest = json.loads(mp.read_text(encoding="utf-8"))
+
+          manifest = {
+              "packageName": "com.sajjat.ai",
+              "gitRef": os.environ.get("GIT_REF", ""),
+              "gitSha": os.environ.get("GIT_SHA", ""),
+              "builtAtUtc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "signatureVerified": os.environ.get("HAS_SIGNING") == "true",
+              "releaseCertSha256": os.environ.get("CERT_SHA256", "CONFIGURE_IN_CI_OR_KEYSTORE"),
+              "apks": apks,
+              "aabs": aabs,
+              "resourcesArsc": arsc_manifest,
+          }
+          out = pathlib.Path("security-artifacts/build_security_manifest.json")
+          out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print(out.read_text(encoding="utf-8"))
+          PY
+
+          {
+            echo "### Build Security Verification"
+            echo "- **Signature Verified (\`apksigner\`)**: \`$SIGNED_VERIFIED\`"
+            echo "- **Checksums**: Generated in \`security-artifacts/SHA256SUMS.txt\`"
+            echo "- **Manifest**: Generated in \`security-artifacts/build_security_manifest.json\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove Temporary Keystore File
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/sajjat-release-signing.jks"
+
+      - name: Upload Release APK & AAB Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sajjat-ai-release-artifacts
+          retention-days: 90
+          path: |
+            app/build/outputs/apk/release/*.apk
+            app/build/outputs/bundle/release/*.aab
+
+      - name: Upload Security Manifest & Backups
+        uses: actions/upload-artifact@v4
+        with:
+          name: sajjat-ai-security-backups
+          retention-days: 90
+          path: |
+            security-artifacts/
+
+  publish_release:
+    name: Publish Signed GitHub Release
+    needs: build_and_verify
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: production-release
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download Verified Release Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: sajjat-ai-release-artifacts
+          path: release-files
+
+      - name: Download Security Manifest & Checksums
+        uses: actions/download-artifact@v4
+        with:
+          name: sajjat-ai-security-backups
+          path: security-files
+
+      - name: Create Protected GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-files/**/*.apk
+            release-files/**/*.aab
+            security-files/build_security_manifest.json
+            security-files/resources_arsc_manifest.json
+            security-files/SHA256SUMS.txt
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

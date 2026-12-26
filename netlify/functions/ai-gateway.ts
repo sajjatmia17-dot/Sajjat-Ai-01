@@ -5,6 +5,7 @@ import {
   recordAdminAudit,
   getAdminAuditLogs,
   verifyAdminPanelPasscode,
+  isAdminPasscodeConfigured,
 } from "../../server/adminAuthService";
 import {
   executeChatWithFallback,
@@ -193,6 +194,17 @@ export default async (req: Request): Promise<Response> => {
     if (req.method === "POST" && pathname.endsWith("/admin/verify-passcode")) {
       const authRes = await authenticateAdmin(req);
       if (authRes.authorized === false) return authRes.response;
+      if (!isAdminPasscodeConfigured()) {
+        return jsonResponse(
+          {
+            authorized: false,
+            needsSetup: true,
+            error:
+              "অ্যাডমিন প্যানেল পাসওয়ার্ড এখনো সেট করা হয়নি। Netlify Environment Variables-এ ADMIN_PANEL_PASSCODE সেট করুন।",
+          },
+          503
+        );
+      }
       const body: any = await req.json().catch(() => ({}));
       const passcode = typeof body?.passcode === "string" ? body.passcode : "";
       if (!verifyAdminPanelPasscode(passcode)) {

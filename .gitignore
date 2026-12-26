@@ -8,3 +8,12 @@ coverage/
 !.env.example
 .sajjat-providers.json
 .sajjat-admin-passcode.json
+.sajjat-resource-integrity.json
+# Android Keystores, signing secrets, and local IDE configs
+*.jks
+*.keystore
+*.p12
+local.properties
+app/build/
+.gradle/
+backups/

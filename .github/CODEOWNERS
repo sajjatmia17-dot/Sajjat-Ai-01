@@ -1,0 +1,14 @@
+# Sajjat Ai — Protected File Ownership
+# Replace @REPLACE_WITH_ADMIN_GITHUB_USERNAME with the GitHub account linked to sajjatmia17@gmail.com.
+# Enable "Require review from Code Owners" in GitHub Branch Protection Rules on `main`.
+
+*                               @REPLACE_WITH_ADMIN_GITHUB_USERNAME
+/app/                           @REPLACE_WITH_ADMIN_GITHUB_USERNAME
+/build.gradle.kts               @REPLACE_WITH_ADMIN_GITHUB_USERNAME
+/settings.gradle.kts            @REPLACE_WITH_ADMIN_GITHUB_USERNAME
+/gradle/                        @REPLACE_WITH_ADMIN_GITHUB_USERNAME
+/.github/                       @REPLACE_WITH_ADMIN_GITHUB_USERNAME
+/server/                        @REPLACE_WITH_ADMIN_GITHUB_USERNAME
+/server.ts                      @REPLACE_WITH_ADMIN_GITHUB_USERNAME
+/database.rules.json            @REPLACE_WITH_ADMIN_GITHUB_USERNAME
+/scripts/backup_and_verify.sh   @REPLACE_WITH_ADMIN_GITHUB_USERNAME

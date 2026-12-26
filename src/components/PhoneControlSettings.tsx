@@ -210,6 +210,9 @@ export const PhoneControlSettings: React.FC<PhoneControlSettingsProps> = ({
     toggleMute: toggleLiveMute,
     audioEnabled: liveAudioEnabled,
     toggleSpeaker: toggleLiveSpeaker,
+    isRecordingTurn: liveIsRecordingTurn,
+    toggleAudioRecordingTurn: toggleLiveAudioTurn,
+    resumeAudioPlayback: resumeLiveAudio,
     startSession: startLiveSession,
     endSession: stopLiveSession,
   } = useSajjatVoiceEngine({
@@ -1545,8 +1548,10 @@ export const PhoneControlSettings: React.FC<PhoneControlSettingsProps> = ({
                 </h5>
                 <p className={`text-[11px] ${mutedTextCls}`}>
                   {isLiveConnected
-                    ? liveConnectionMode === "netlify_loop"
-                      ? `সংযুক্ত (Netlify Voice · ${liveFormattedDuration})`
+                    ? liveConnectionMode === "speech_loop"
+                      ? `সংযুক্ত (Browser Voice · ${liveFormattedDuration})`
+                      : liveConnectionMode === "audio_turn"
+                      ? `সংযুক্ত (Audio Turn · ${liveFormattedDuration})`
                       : `সংযুক্ত (লাইভ অডিও · ${liveFormattedDuration})`
                     : liveCallState === "connecting"
                     ? "সংযোগ হচ্ছে..."
@@ -1565,21 +1570,43 @@ export const PhoneControlSettings: React.FC<PhoneControlSettingsProps> = ({
           <p className={`text-[11px] leading-relaxed ${mutedTextCls}`}>
             {backendStatus?.liveWsSupported
               ? "রিয়েল-টাইম অডিও ও স্ক্রিন শেয়ার স্ট্রিমিং প্রস্তুত।"
-              : "Netlify Serverless পরিবেশে স্মার্ট ভয়েস লুপ মোডে রিয়েল-টাইম কথোপকথন চলবে।"}
+              : "Serverless পরিবেশে স্মার্ট ব্রাউজার ভয়েস মোডে রিয়েল-টাইম কথোপকথন চলবে।"}
           </p>
 
           {!isLiveSessionActive || liveCallState === "error" || liveCallState === "permission_denied" ? (
             <button
               type="button"
               disabled={!toggles.masterEnabled || !toggles.liveVoiceConversation}
-              onClick={startLiveSession}
+              onClick={() => {
+                resumeLiveAudio();
+                startLiveSession();
+              }}
               className="w-full min-h-[44px] px-4 py-2 rounded-xl bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-40"
             >
               <Radio className="w-4 h-4" />
               <span>লাইভ কথোপকথন শুরু করুন</span>
             </button>
           ) : (
-            <div className="flex items-center gap-2">
+            <div className="space-y-2">
+              {isLiveConnected && liveConnectionMode === "audio_turn" && (
+                <button
+                  type="button"
+                  disabled={liveIsMuted || liveCallState === "thinking"}
+                  onClick={() => {
+                    resumeLiveAudio();
+                    toggleLiveAudioTurn();
+                  }}
+                  className={`w-full min-h-[42px] px-3 py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-40 ${
+                    liveIsRecordingTurn
+                      ? "bg-rose-600 hover:bg-rose-500 text-white animate-pulse"
+                      : "bg-indigo-600 hover:bg-indigo-500 text-white"
+                  }`}
+                >
+                  <Mic className="w-4 h-4" />
+                  <span>{liveIsRecordingTurn ? "রেকর্ড বন্ধ করে পাঠান" : "কথা বলতে ট্যাপ করুন"}</span>
+                </button>
+              )}
+              <div className="flex items-center gap-2">
               <button
                 type="button"
                 onClick={toggleLiveMute}
@@ -1614,6 +1641,7 @@ export const PhoneControlSettings: React.FC<PhoneControlSettingsProps> = ({
                 <PhoneOff className="w-4 h-4" />
                 <span>কল বন্ধ করুন</span>
               </button>
+              </div>
             </div>
           )}
 

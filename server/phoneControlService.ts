@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI } from "@google/genai";
 
 export type PhoneControlRuntime = "node-server" | "netlify-function";
 
@@ -49,20 +49,25 @@ export interface VoiceCommandResult {
   timestamp: string;
 }
 
-const PHONE_CONTROL_MODEL = "gemini-4-hydrogen";
-const PHONE_LIVE_MODEL = "gemini-3.8-live";
-const FALLBACK_MODELS = [PHONE_CONTROL_MODEL, "gemini-3.8-flash", "gemini-3.1-flash-lite"];
-
-function getServerGeminiKey(): string {
-  return (process.env.GEMINI_API_KEY || "").trim();
+export interface VoiceAudioCommandResult extends VoiceCommandResult {
+  transcript?: string;
 }
 
-function createGeminiClient(apiKey: string): GoogleGenAI {
+const PHONE_CONTROL_MODEL = "gemini-3.5-flash-lite";
+const PHONE_LIVE_MODEL = "gemini-4-live";
+const FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-4-hydrogen"];
+const MODEL_TIMEOUT_MS = 14000;
+
+function getServerGeminiKey(overrideKey?: string): string {
+  const candidate = (overrideKey || process.env.GEMINI_API_KEY || "").trim();
+  if (!candidate || candidate === "MY_GEMINI_API_KEY" || candidate.length < 6) return "";
+  return candidate;
+}
+
+function createInteractionsClient(apiKey: string): GoogleGenAI {
   return new GoogleGenAI({
     apiKey,
-    apiVersion: "v1beta",
     httpOptions: {
-      apiVersion: "v1beta",
       headers: {
         "User-Agent": "aistudio-build",
       },
@@ -70,8 +75,34 @@ function createGeminiClient(apiKey: string): GoogleGenAI {
   });
 }
 
-export function getPhoneControlStatus(runtime: PhoneControlRuntime): PhoneControlStatusResult {
-  const apiKey = getServerGeminiKey();
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function parseJsonResponseSafely(rawText: string): any {
+  const trimmed = rawText.trim();
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  return JSON.parse(unfenced);
+}
+
+export function getPhoneControlStatus(
+  runtime: PhoneControlRuntime,
+  apiKeyOverride?: string
+): PhoneControlStatusResult {
+  const apiKey = getServerGeminiKey(apiKeyOverride);
   const configured = apiKey.length > 5 && apiKey !== "MY_GEMINI_API_KEY";
 
   return {
@@ -108,8 +139,9 @@ export async function analyzeScreenWithGemini(params: {
   mimeType?: string;
   question?: string;
   language?: "bn" | "en";
+  apiKeyOverride?: string;
 }): Promise<ScreenAnalysisResult> {
-  const apiKey = getServerGeminiKey();
+  const apiKey = getServerGeminiKey(params.apiKeyOverride);
   if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
     return {
       success: false,
@@ -145,62 +177,68 @@ Rules:
 - Never invent UI elements that are not visible in the image.
 - If sensitive data like passwords, OTP, or bank card numbers appear, warn the user gently in safetyNote.`;
 
-  const ai = createGeminiClient(apiKey);
+  const ai = createInteractionsClient(apiKey);
   let lastError: any = null;
 
   for (const modelName of FALLBACK_MODELS) {
     try {
-      const response = await ai.models.generateContent({
-        model: modelName,
-        contents: [
-          {
-            role: "user",
-            parts: [
-              {
-                inlineData: {
-                  data: cleanBase64,
-                  mimeType,
+      const interaction = await withTimeout(
+        ai.interactions.create({
+          model: modelName,
+          input: [
+            {
+              type: "image",
+              mime_type: mimeType,
+              data: cleanBase64,
+            },
+            {
+              type: "text",
+              text: promptText,
+            },
+          ],
+          store: false,
+          ...(modelName === "gemini-4-hydrogen"
+            ? { generation_config: { thinking_level: "low" as const } }
+            : {}),
+          response_format: {
+            type: "text",
+            mime_type: "application/json",
+            schema: {
+              type: "object",
+              properties: {
+                summary: {
+                  type: "string",
+                  description: "1-2 short sentences in Bengali summarizing the screen for voice playback.",
+                },
+                whatIsOnScreen: {
+                  type: "string",
+                  description: "Detailed clear Bengali explanation of what is shown on the screen.",
+                },
+                nextSteps: {
+                  type: "array",
+                  items: { type: "string" },
+                  description: "Step-by-step instructions in Bengali on where to click/tap next.",
+                },
+                suggestedActionLabel: {
+                  type: "string",
+                  description: "Short Bengali label for the primary next click/tap action.",
+                },
+                safetyNote: {
+                  type: "string",
+                  description: "Optional Bengali privacy/safety warning if sensitive fields are visible, else empty string.",
                 },
               },
-              { text: promptText },
-            ],
-          },
-        ],
-        config: {
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              summary: {
-                type: Type.STRING,
-                description: "1-2 short sentences in Bengali summarizing the screen for voice playback.",
-              },
-              whatIsOnScreen: {
-                type: Type.STRING,
-                description: "Detailed clear Bengali explanation of what is shown on the screen.",
-              },
-              nextSteps: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-                description: "Step-by-step instructions in Bengali on where to click/tap next.",
-              },
-              suggestedActionLabel: {
-                type: Type.STRING,
-                description: "Short Bengali label for the primary next click/tap action.",
-              },
-              safetyNote: {
-                type: Type.STRING,
-                description: "Optional Bengali privacy/safety warning if sensitive fields are visible, else empty string.",
-              },
+              required: ["summary", "whatIsOnScreen", "nextSteps", "suggestedActionLabel"],
             },
-            required: ["summary", "whatIsOnScreen", "nextSteps", "suggestedActionLabel"],
           },
-        },
-      });
+        }),
+        MODEL_TIMEOUT_MS,
+        `Screen analyze (${modelName})`
+      );
 
-      const rawText = response.text?.trim() || "";
+      const rawText = interaction.output_text?.trim() || "";
       if (rawText) {
-        const parsed = JSON.parse(rawText);
+        const parsed = parseJsonResponseSafely(rawText);
         return {
           success: true,
           model: modelName,
@@ -235,8 +273,9 @@ export async function processPhoneVoiceCommand(params: {
   language?: "bn" | "en";
   hasScreenShare?: boolean;
   history?: Array<{ role: "user" | "assistant"; text: string }>;
+  apiKeyOverride?: string;
 }): Promise<VoiceCommandResult> {
-  const apiKey = getServerGeminiKey();
+  const apiKey = getServerGeminiKey(params.apiKeyOverride);
   if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
     return {
       success: false,
@@ -261,14 +300,14 @@ export async function processPhoneVoiceCommand(params: {
     .map((h) => `${h.role === "user" ? "User" : "Sajjat AI"}: ${h.text}`)
     .join("\n");
 
-  const prompt = `You are "Sajjat Ai Mobile Control" — a helpful voice & phone guidance assistant inside the Sajjat Ai web app (created by Sajjat Mia).
+  const prompt = `You are "Sajjat AI" — a helpful voice & phone guidance assistant inside the Sajjat Ai web app (created by Sajjat Mia). Never refer to yourself as Gemini or Google.
 Analyze the user's spoken/typed command and classify the intent accurately.
 
 Available intents:
 1. "open_app": When user wants to open an app (e.g. "Open WhatsApp", "হোয়াটসঅ্যাপ খোলো", "Open Facebook", "ফেসবুক চালাও", "IMO খোলো", "TikTok খোলো", "YouTube খোলো", "Gmail", "Maps", "Telegram", "Instagram", "Messenger", "Settings", "Phone", "Play Store"). Set appKey to lowercase canonical name like "whatsapp", "facebook", "imo", "tiktok", "youtube", "messenger", "instagram", "telegram", "gmail", "maps", "playstore", "settings", "phone", or the app name.
-2. "phone_search": When user asks where to find a phone setting or app on Android/iPhone or Facebook settings (e.g. "WiFi setting kothay", "Facebook settings কোথায়", "Bluetooth চালু করবো কীভাবে", "ডিসপ্লে ব্রাইটনেস বা অ্যাপ পারমিশন কোথায়", "ফোনে কোনো অ্যাপ খুঁজছি"). IMPORTANT: Never claim a pure web browser can click inside third-party Android apps or read private Android System Settings directly! Explain clearly how the user can find it manually and put an honest limitation note in limitationNote.
-3. "analyze_screen": When user asks to check, read, or guide them on their screen (e.g. "স্ক্রিনে কী দেখাচ্ছে", "কোথায় ক্লিক করবো", "Analyze my screen").
-4. "chat": Any general question, conversation, study/coding help, or daily assistance.
+2. "phone_search": When user asks where to find a phone setting or app on Android/iPhone or Facebook settings. Never claim a web browser can click inside third-party Android apps directly; give clear manual steps and put an honest limitation note in limitationNote.
+3. "analyze_screen": When user asks to check, read, or guide them on their screen.
+4. "chat": Any general question, greeting, conversation, study/coding help, or daily assistance.
 
 ${historyContext ? `Recent conversation:\n${historyContext}\n` : ""}
 Screen share active right now: ${params.hasScreenShare ? "Yes" : "No"}
@@ -276,53 +315,62 @@ Preferred reply language: ${params.language === "en" ? "English (with Bangla sup
 
 User command: "${userText}"`;
 
-  const ai = createGeminiClient(apiKey);
+  const ai = createInteractionsClient(apiKey);
   let lastError: any = null;
 
   for (const modelName of FALLBACK_MODELS) {
     try {
-      const response = await ai.models.generateContent({
-        model: modelName,
-        contents: [{ role: "user", parts: [{ text: prompt }] }],
-        config: {
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              intent: {
-                type: Type.STRING,
-                description: 'One of: "open_app", "phone_search", "analyze_screen", "chat"',
+      const interaction = await withTimeout(
+        ai.interactions.create({
+          model: modelName,
+          input: prompt,
+          store: false,
+          ...(modelName === "gemini-4-hydrogen"
+            ? { generation_config: { thinking_level: "low" as const } }
+            : {}),
+          response_format: {
+            type: "text",
+            mime_type: "application/json",
+            schema: {
+              type: "object",
+              properties: {
+                intent: {
+                  type: "string",
+                  description: 'One of: "open_app", "phone_search", "analyze_screen", "chat"',
+                },
+                appKey: {
+                  type: "string",
+                  description: "Canonical lowercase app name if intent is open_app, else empty string.",
+                },
+                searchTopic: {
+                  type: "string",
+                  description: "Setting or app topic if intent is phone_search, else empty string.",
+                },
+                spokenReply: {
+                  type: "string",
+                  description: "Concise natural reply (1-3 sentences) suitable to be read aloud via SpeechSynthesis.",
+                },
+                steps: {
+                  type: "array",
+                  items: { type: "string" },
+                  description: "Optional step-by-step instructions.",
+                },
+                limitationNote: {
+                  type: "string",
+                  description: "Honest web limitation notice when phone_search or system control is requested, else empty string.",
+                },
               },
-              appKey: {
-                type: Type.STRING,
-                description: "Canonical lowercase app name if intent is open_app, else empty string.",
-              },
-              searchTopic: {
-                type: Type.STRING,
-                description: "Setting or app topic if intent is phone_search, else empty string.",
-              },
-              spokenReply: {
-                type: Type.STRING,
-                description: "Concise natural reply (2-3 sentences) suitable to be read aloud via SpeechSynthesis.",
-              },
-              steps: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-                description: "Optional step-by-step instructions (especially for phone_search or guidance).",
-              },
-              limitationNote: {
-                type: Type.STRING,
-                description: "Honest web limitation notice when phone_search or system control is requested, else empty string.",
-              },
+              required: ["intent", "spokenReply", "steps"],
             },
-            required: ["intent", "spokenReply", "steps"],
           },
-        },
-      });
+        }),
+        MODEL_TIMEOUT_MS,
+        `Voice command (${modelName})`
+      );
 
-      const rawText = response.text?.trim() || "";
+      const rawText = interaction.output_text?.trim() || "";
       if (rawText) {
-        const parsed = JSON.parse(rawText);
+        const parsed = parseJsonResponseSafely(rawText);
         const validIntents = ["open_app", "phone_search", "analyze_screen", "chat"];
         const intent = validIntents.includes(parsed.intent) ? parsed.intent : "chat";
 
@@ -352,6 +400,145 @@ User command: "${userText}"`;
     success: false,
     errorCode: "API_ERROR",
     error: lastError?.message || "ভয়েস নির্দেশ প্রসেস করতে সমস্যা হয়েছে।",
+    timestamp: new Date().toISOString(),
+  };
+}
+
+export async function processPhoneVoiceAudioCommand(params: {
+  audioBase64: string;
+  mimeType?: string;
+  language?: "bn" | "en";
+  hasScreenShare?: boolean;
+  history?: Array<{ role: "user" | "assistant"; text: string }>;
+  apiKeyOverride?: string;
+}): Promise<VoiceAudioCommandResult> {
+  const apiKey = getServerGeminiKey(params.apiKeyOverride);
+  if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
+    return {
+      success: false,
+      errorCode: "MISSING_API_KEY",
+      error: "সার্ভারে এআই API Key সেট করা নেই। Netlify Environment Variables-এ যোগ করুন।",
+      timestamp: new Date().toISOString(),
+    };
+  }
+
+  const rawAudio = (params.audioBase64 || "").trim();
+  if (!rawAudio) {
+    return {
+      success: false,
+      errorCode: "INVALID_INPUT",
+      error: "অডিও ডেটা পাওয়া যায়নি।",
+      timestamp: new Date().toISOString(),
+    };
+  }
+
+  const dataUrlMatch = rawAudio.match(/^data:(audio\/[a-zA-Z0-9.+-]+)(?:;[^,]*)?,(.+)$/);
+  const mimeType = dataUrlMatch?.[1] || params.mimeType || "audio/webm";
+  const cleanBase64 = dataUrlMatch?.[2] || rawAudio;
+
+  const historyContext = (params.history || [])
+    .slice(-4)
+    .map((h) => `${h.role === "user" ? "User" : "Sajjat AI"}: ${h.text}`)
+    .join("\n");
+
+  const prompt = `You are "Sajjat AI", a friendly, intelligent real-time voice assistant created and owned by Sajjat Mia.
+Listen carefully to the user's spoken audio clip.
+1. Transcribe accurately what the user said in "transcript" (in Bengali or English as spoken).
+2. Classify the intent ("open_app", "phone_search", "analyze_screen", or "chat") and produce a concise, warm, natural "spokenReply" (1-3 sentences) suitable to be read aloud via voice synthesis.
+${historyContext ? `\nRecent conversation:\n${historyContext}\n` : ""}
+Screen share active right now: ${params.hasScreenShare ? "Yes" : "No"}
+Preferred reply language: ${params.language === "en" ? "English (with Bangla support if user spoke Bangla)" : "Natural Bengali (বাংলা)"}`;
+
+  const ai = createInteractionsClient(apiKey);
+  let lastError: any = null;
+
+  for (const modelName of FALLBACK_MODELS) {
+    try {
+      const interaction = await withTimeout(
+        ai.interactions.create({
+          model: modelName,
+          input: [
+            {
+              type: "audio",
+              mime_type: mimeType,
+              data: cleanBase64,
+            },
+            {
+              type: "text",
+              text: prompt,
+            },
+          ],
+          store: false,
+          ...(modelName === "gemini-4-hydrogen"
+            ? { generation_config: { thinking_level: "low" as const } }
+            : {}),
+          response_format: {
+            type: "text",
+            mime_type: "application/json",
+            schema: {
+              type: "object",
+              properties: {
+                transcript: {
+                  type: "string",
+                  description: "Accurate transcription of what the user said in the audio.",
+                },
+                intent: {
+                  type: "string",
+                  description: 'One of: "open_app", "phone_search", "analyze_screen", "chat"',
+                },
+                appKey: { type: "string" },
+                searchTopic: { type: "string" },
+                spokenReply: {
+                  type: "string",
+                  description: "Concise natural voice reply (1-3 sentences) in Bengali or English.",
+                },
+                steps: {
+                  type: "array",
+                  items: { type: "string" },
+                },
+                limitationNote: { type: "string" },
+              },
+              required: ["transcript", "intent", "spokenReply", "steps"],
+            },
+          },
+        }),
+        MODEL_TIMEOUT_MS,
+        `Voice audio (${modelName})`
+      );
+
+      const rawText = interaction.output_text?.trim() || "";
+      if (rawText) {
+        const parsed = parseJsonResponseSafely(rawText);
+        const validIntents = ["open_app", "phone_search", "analyze_screen", "chat"];
+        const intent = validIntents.includes(parsed.intent) ? parsed.intent : "chat";
+
+        return {
+          success: true,
+          model: modelName,
+          transcript: String(parsed.transcript || "").trim(),
+          result: {
+            intent,
+            appKey: parsed.appKey ? String(parsed.appKey).toLowerCase().trim() : undefined,
+            searchTopic: parsed.searchTopic ? String(parsed.searchTopic).trim() : undefined,
+            spokenReply: String(parsed.spokenReply || "আমি আপনার কথা বুঝতে পেরেছি।"),
+            steps: Array.isArray(parsed.steps)
+              ? parsed.steps.map((s: any) => String(s)).filter(Boolean)
+              : [],
+            limitationNote: parsed.limitationNote ? String(parsed.limitationNote) : undefined,
+          },
+          timestamp: new Date().toISOString(),
+        };
+      }
+    } catch (err: any) {
+      lastError = err;
+      console.warn(`[Phone Control Voice Audio] Model ${modelName} error:`, err?.message || err);
+    }
+  }
+
+  return {
+    success: false,
+    errorCode: "API_ERROR",
+    error: lastError?.message || "ভয়েস অডিও প্রসেস করতে সমস্যা হয়েছে।",
     timestamp: new Date().toISOString(),
   };
 }
