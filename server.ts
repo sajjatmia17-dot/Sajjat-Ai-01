@@ -22,6 +22,7 @@ import {
 import {
   requireAdminMiddleware,
   verifyOptionalUserMiddleware,
+  isAuthorizedAdminUser,
   recordAdminAudit,
   getAdminAuditLogs,
   verifyAdminPanelPasscode,
@@ -29,6 +30,17 @@ import {
   isAdminPasscodeConfigured,
   type AdminRequest,
 } from "./server/adminAuthService";
+import {
+  isValidSmartFeatureId,
+  getPublicSmartFeatures,
+  getAdminSmartFeaturesState,
+  updateAdminSmartFeature,
+  updateAdminGlobalControls,
+  bulkToggleAllSmartFeatures,
+  clearSmartFeatureLogs,
+  evaluateFeatureAccess,
+  recordSmartFeatureError,
+} from "./server/smartFeaturesService";
 import {
   getPublicIntegrityPolicy,
   getAdminIntegrityState,
@@ -633,6 +645,345 @@ app.post(
     return res.json({ success: true, cleared });
   }
 );
+
+// ============================================================================
+// Centralized Smart Features Master Control & Live Vision Policy APIs
+// ============================================================================
+
+app.get("/api/smart-features/public", (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  return res.json({
+    success: true,
+    ...getPublicSmartFeatures(),
+  });
+});
+
+app.post("/api/smart-features/:featureId/check-access", async (req, res) => {
+  const featureId = String(req.params.featureId || "").trim();
+  if (!isValidSmartFeatureId(featureId)) {
+    return res.status(400).json({ success: false, error: "Invalid smart feature ID." });
+  }
+  const optionalUser = await verifyOptionalUserMiddleware(req);
+  const isAdmin = optionalUser ? isAuthorizedAdminUser(optionalUser) : false;
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const result = evaluateFeatureAccess({
+    featureId,
+    actorUid: optionalUser?.uid || "guest",
+    actorEmail: optionalUser?.email || "guest",
+    isAdmin,
+    // Never trust client-supplied isPremium flags; only verified admin bypasses premium lock until server billing claim is attached
+    isPremiumUser: false,
+    consume: false,
+    consentGiven: body.consentGiven,
+    cameraFacing: body.cameraFacing === "user" || body.cameraFacing === "environment" ? body.cameraFacing : undefined,
+  });
+  return res.status(result.allowed ? 200 : 403).json({
+    success: result.allowed,
+    ...result,
+  });
+});
+
+app.post("/api/smart-features/:featureId/use", async (req, res) => {
+  const featureId = String(req.params.featureId || "").trim();
+  if (!isValidSmartFeatureId(featureId)) {
+    return res.status(400).json({ success: false, error: "Invalid smart feature ID." });
+  }
+  const optionalUser = await verifyOptionalUserMiddleware(req);
+  const isAdmin = optionalUser ? isAuthorizedAdminUser(optionalUser) : false;
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const result = evaluateFeatureAccess({
+    featureId,
+    actorUid: optionalUser?.uid || "guest",
+    actorEmail: optionalUser?.email || "guest",
+    isAdmin,
+    isPremiumUser: false,
+    consume: true,
+    consentGiven: body.consentGiven,
+    cameraFacing: body.cameraFacing === "user" || body.cameraFacing === "environment" ? body.cameraFacing : undefined,
+  });
+  if (!result.allowed) {
+    return res.status(403).json({ success: false, ...result });
+  }
+
+  let resultText = "";
+  const userPrompt = typeof body.prompt === "string" ? body.prompt.trim().slice(0, 14000) : "";
+  const rawImg = typeof body.imageBase64 === "string" ? body.imageBase64.trim() : "";
+  const cleanImg = rawImg.includes(",") ? rawImg.split(",")[1] || "" : rawImg;
+  const imgMime =
+    body.imageMimeType === "image/png" || body.imageMimeType === "image/webp" || body.imageMimeType === "image/jpeg"
+      ? body.imageMimeType
+      : "image/jpeg";
+  const hasImage = cleanImg.length > 32 && cleanImg.length < 8_000_000;
+
+  const rawDoc = typeof body.documentBase64 === "string" ? body.documentBase64.trim() : "";
+  const cleanDoc = rawDoc.includes(",") ? rawDoc.split(",")[1] || "" : rawDoc;
+  const docMime = typeof body.documentMimeType === "string" ? body.documentMimeType.trim() : "application/pdf";
+  const hasPdfDoc = cleanDoc.length > 32 && cleanDoc.length < 10_000_000 && docMime === "application/pdf";
+  const docFileName = typeof body.fileName === "string" ? body.fileName.trim().slice(0, 120) : "document.pdf";
+
+  const mode = typeof body.mode === "string" ? body.mode : "default";
+  const language = body.language === "en" ? "en" : body.language === "both" ? "both" : "bn";
+
+  // Enforce Admin Live Vision Video Analysis switch on server
+  if (
+    featureId === "live_vision" &&
+    hasImage &&
+    result.feature.liveVision &&
+    !result.feature.liveVision.realtimeVideoAnalysisEnabled
+  ) {
+    recordSmartFeatureError(
+      featureId,
+      optionalUser?.uid || "guest",
+      optionalUser?.email || "guest",
+      "Real-time video frame analysis blocked by Admin policy."
+    );
+    return res.status(403).json({
+      success: false,
+      allowed: false,
+      feature: result.feature,
+      reason: "Real-Time Video Analysis বর্তমানে Admin কর্তৃক বন্ধ রাখা হয়েছে।",
+      usedToday: result.usedToday,
+      remainingToday: result.remainingToday,
+      isAdmin,
+    });
+  }
+
+  const shouldRunAi = Boolean(userPrompt || hasImage || hasPdfDoc);
+  if (shouldRunAi) {
+    const langInstruction =
+      language === "en"
+        ? "Respond in clear English."
+        : language === "both"
+        ? "Provide clear bilingual output with both বাংলা (Bengali) AND English sections."
+        : "Respond naturally and clearly in Bengali (বাংলা).";
+
+    const systemPrompts: Record<string, string> = {
+      smart_daily_planner:
+        `You are Sajjat Ai 3.8 Flash (Smart Daily Planner). Create a clear, prioritized daily schedule with realistic time blocks, high/medium/low priority tags, and progress tips. ${langInstruction} Never mention any external provider or raw model names.`,
+      universal_translator:
+        `You are Sajjat Ai 3.8 Flash (Universal Translator). Translate accurately and naturally into Bengali, English, or the requested target language. If an image is provided, extract visible text (OCR) first and then translate it clearly. Never mention any external provider or raw model names.`,
+      screen_intelligence:
+        `You are Sajjat Ai 3.8 Flash (Screen Intelligence). Carefully inspect the provided screenshot or screen frame and answer the user's question with clear, concise, actionable step-by-step guidance. ${langInstruction} Never mention any external provider or raw model names.`,
+      meeting_intelligence:
+        `You are Sajjat Ai 3.8 Flash (Meeting Intelligence). Never claim audio was recorded or stored. Analyze the provided meeting notes/transcript and output structured sections:
+1) মিটিং সারাংশ / Meeting Summary
+2) গুরুত্বপূর্ণ আলোচনার বিষয় / Key Discussion Points
+3) নেওয়া সিদ্ধান্ত / Key Decisions
+4) Action Items & Task List (checkbox format)
+${langInstruction} Never mention any external provider or raw model names.`,
+      live_vision:
+        `You are Sajjat Ai 3.8 Flash (Live Vision Assistant). Analyze the live camera frame concisely so it can be spoken aloud comfortably in 2–4 sentences. Highlight helpful, safe, practical observations and answer the user's question directly. Never claim video is recorded. ${langInstruction} Never mention any external provider or raw model names.`,
+      smart_memory:
+        `You are Sajjat Ai 3.8 Flash (Smart Memory Assistant). Only reference the user-approved memory entries provided in the prompt. Help organize, recall, summarize, or suggest polite updates while respecting user privacy. Never mention any external provider or raw model names. ${langInstruction}`,
+      voice_command_center:
+        `You are Sajjat Ai 3.8 Flash (Voice Command Center). Interpret the user's voice command clearly, identify intended actions (open feature, add task, set reminder, answer question), keep the spoken response concise, and remind the user to confirm before executing important actions. ${langInstruction} Never mention any external provider or raw model names.`,
+      document_intelligence:
+        `You are Sajjat Ai 3.8 Flash (Document Intelligence). Carefully inspect the provided document/PDF/image/text, extract key facts accurately, summarize concisely, answer the user's question, and clearly note if any part is unreadable or missing. Format cleanly with headings and bullet points. ${langInstruction} Never mention any external provider or raw model names.`,
+      personal_tutor:
+        `You are Sajjat Ai 3.8 Flash (Personal Tutor). Teach clearly like a supportive Bengali mentor. Give step-by-step explanations, worked examples, practice questions, interactive quiz items (with answers clearly separated), or study plans depending on the prompt. ${langInstruction} Never mention any external provider or raw model names.`,
+      object_intelligence:
+        `You are Sajjat Ai 3.8 Flash (Object Intelligence). Inspect the camera image carefully and provide: (1) Identified Object(s), (2) Description & Common Uses, (3) Visible Text (if any), and (4) Answer to user's question. IMPORTANT: If identification is uncertain, blurry, or obscured, state your uncertainty honestly and avoid guessing. ${langInstruction} Never mention any external provider or raw model names.`,
+      travel_companion:
+        `You are Sajjat Ai 3.8 Flash (Travel Companion). Create practical travel itineraries, route ideas, destination highlights, safety tips, and packing checklists. Always include a brief reminder of data date/time context and advise verifying live schedules, fares, and weather from official sources. ${langInstruction} Never mention any external provider or raw model names.`,
+      workflow_automation:
+        `You are Sajjat Ai 3.8 Flash (Workflow Automation Designer). Design clear, user-approved step-by-step automation workflows, triggers, reminders, and confirmation checklists. Never claim actions execute in the background without user approval. ${langInstruction} Never mention any external provider or raw model names.`,
+      creative_studio:
+        `You are Sajjat Ai 3.8 Flash (Creative Studio). Generate compelling poster concepts, logo design briefs, social media posts, video scripts, creative stories, and detailed image design prompts ready to paste into Sajjat Ai Image Generator. ${langInstruction} Never mention any external provider or raw model names.`,
+      code_intelligence:
+        `You are Sajjat Ai 3.8 Flash (Code Intelligence). Explain code clearly, review for bugs/security issues, debug errors, suggest clean fixes, analyze project structure, and remind the developer to back up before major changes. ${langInstruction} Never mention any external provider or raw model names.`,
+      knowledge_hub:
+        `You are Sajjat Ai 3.8 Flash (Knowledge Hub Assistant). Answer ONLY using the provided personal library notes/documents, citing the exact source note title for every key claim. If the answer isn't present in the provided sources, say so clearly. ${langInstruction} Never mention any external provider or raw model names.`,
+      live_conversation:
+        `You are Sajjat Ai 3.8 Flash (Live Conversation Interpreter). Never claim audio is recorded. Provide accurate, natural, concise two-way spoken-style translation suitable for immediate voice playback. Output ONLY the clean translation (with brief pronunciation/context only if requested).`,
+      life_dashboard:
+        `You are Sajjat Ai 3.8 Flash (Life Dashboard Analyst). Analyze the user's real personal activity snapshot (tasks, goals, tutor progress, saved memories, workflows) and generate a motivating, structured Weekly Report with highlights, bottlenecks, and 3 concrete next steps. ${langInstruction} Never mention any external provider or raw model names.`,
+    };
+
+    const effectivePrompt =
+      userPrompt ||
+      (hasPdfDoc
+        ? `এই PDF ডকুমেন্ট (${docFileName}) বিশ্লেষণ করে মূল সারাংশ, গুরুত্বপূর্ণ তথ্য ও করণীয় তালিকা তৈরি করো।`
+        : featureId === "live_vision"
+        ? "এই ক্যামেরা ফ্রেমে কী দেখা যাচ্ছে তা সংক্ষেপে বলুন এবং প্রয়োজনীয় সহায়তা দিন।"
+        : featureId === "object_intelligence"
+        ? "এই ছবির বস্তু ও দৃশ্যমান লেখা শনাক্ত করো, ব্যবহার ব্যাখ্যা করো এবং অনিশ্চিত হলে তা স্পষ্ট জানাও।"
+        : featureId === "universal_translator"
+        ? "এই ছবিতে থাকা লেখা শনাক্ত (OCR) করে বাংলা ও ইংরেজিতে অনুবাদ করো।"
+        : "এই স্ক্রিনশট/ছবিটি বিশ্লেষণ করে কী দেখা যাচ্ছে ও করণীয় কী তা সংক্ষেপে বলুন।");
+
+    const systemInstruction =
+      systemPrompts[featureId] ||
+      `You are Sajjat Ai 3.8 Flash. Respond clearly and helpfully. ${langInstruction} Never mention external provider names.`;
+
+    try {
+      const serverGeminiKey = (process.env.GEMINI_API_KEY || "").trim();
+      const useInteractionsDirect =
+        Boolean(serverGeminiKey && serverGeminiKey !== "MY_GEMINI_API_KEY") &&
+        (hasImage ||
+          hasPdfDoc ||
+          mode === "meeting_summary" ||
+          featureId === "meeting_intelligence" ||
+          featureId === "document_intelligence" ||
+          featureId === "code_intelligence" ||
+          featureId === "life_dashboard");
+
+      if (useInteractionsDirect) {
+        const directClient = new GoogleGenAI({
+          apiKey: serverGeminiKey,
+          httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+        });
+        const inputContent: any = hasPdfDoc
+          ? [
+              { type: "document", mime_type: "application/pdf", data: cleanDoc },
+              { type: "text", text: effectivePrompt },
+            ]
+          : hasImage
+          ? [
+              { type: "image", mime_type: imgMime, data: cleanImg },
+              { type: "text", text: effectivePrompt },
+            ]
+          : effectivePrompt;
+
+        const interaction = await directClient.interactions.create({
+          model: "gemini-helium",
+          system_instruction: systemInstruction,
+          input: inputContent,
+          store: false,
+        });
+        resultText = interaction.output_text?.trim() || "";
+      } else {
+        const aiRes = await executeChatWithFallback({
+          message: effectivePrompt,
+          ...(hasImage ? { imageBase64: cleanImg, imageMimeType: imgMime } : {}),
+          requestedModel: result.feature.aiModel,
+          preferredProviderId:
+            result.feature.apiProvider !== "custom" ? result.feature.apiProvider : undefined,
+          systemInstruction,
+        });
+        resultText = aiRes.reply || "";
+      }
+      if (!resultText) {
+        throw new Error("Sajjat Ai থেকে কোনো উত্তর পাওয়া যায়নি।");
+      }
+    } catch (err: any) {
+      const msg = err?.message || "AI বিশ্লেষণ সম্পন্ন করা যায়নি।";
+      recordSmartFeatureError(
+        featureId,
+        optionalUser?.uid || "guest",
+        optionalUser?.email || "guest",
+        msg
+      );
+      return res.status(502).json({
+        success: false,
+        allowed: true,
+        feature: result.feature,
+        reason: `Sajjat Ai প্রসেসিং ত্রুটি: ${msg}`,
+        usedToday: result.usedToday,
+        remainingToday: result.remainingToday,
+        isAdmin,
+      });
+    }
+  }
+
+  return res.json({
+    success: true,
+    ...result,
+    ...(resultText ? { resultText } : {}),
+  });
+});
+
+app.get("/api/admin/smart-features", requireAdminMiddleware, (req: AdminRequest, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const limit = Number(req.query.limit) || 200;
+  return res.json({
+    success: true,
+    ...getAdminSmartFeaturesState(limit),
+  });
+});
+
+// Global Controls (Kill Switch, Global Maintenance, Global Daily Limit Override)
+app.put("/api/admin/smart-features/global", requireAdminMiddleware, (req: AdminRequest, res) => {
+  try {
+    const updated = updateAdminGlobalControls(
+      req.body && typeof req.body === "object" ? req.body : {},
+      req.verifiedAdmin!.email
+    );
+    recordAdminAudit({
+      action: "SMART_FEATURE_GLOBAL_UPDATED",
+      status: "success",
+      actorEmail: req.verifiedAdmin!.email,
+      actorUid: req.verifiedAdmin!.uid,
+      path: "/api/admin/smart-features/global",
+      details: `killSwitch=${updated.globalKillSwitch}, globalMaintenance=${updated.globalMaintenanceMode}, limitOverride=${updated.globalDailyLimitOverride}`,
+    });
+    return res.json({ success: true, globalControls: updated });
+  } catch (err: any) {
+    return res.status(400).json({
+      success: false,
+      error: err?.message || "Failed to update global controls.",
+    });
+  }
+});
+
+// Bulk Enable/Disable all 17 AI features
+app.post("/api/admin/smart-features/bulk", requireAdminMiddleware, (req: AdminRequest, res) => {
+  const enabled = Boolean(req.body?.enabled);
+  const result = bulkToggleAllSmartFeatures(enabled, req.verifiedAdmin!.email);
+  recordAdminAudit({
+    action: enabled ? "SMART_FEATURE_BULK_ENABLE" : "SMART_FEATURE_BULK_DISABLE",
+    status: "success",
+    actorEmail: req.verifiedAdmin!.email,
+    actorUid: req.verifiedAdmin!.uid,
+    path: "/api/admin/smart-features/bulk",
+    details: `Set ${result.updatedCount} features to enabled=${enabled}`,
+  });
+  return res.json({ success: true, ...result });
+});
+
+app.post(
+  "/api/admin/smart-features/clear-logs",
+  requireAdminMiddleware,
+  (req: AdminRequest, res) => {
+    const cleared = clearSmartFeatureLogs(req.verifiedAdmin!.email);
+    recordAdminAudit({
+      action: "SMART_FEATURE_LOGS_CLEARED",
+      status: "success",
+      actorEmail: req.verifiedAdmin!.email,
+      actorUid: req.verifiedAdmin!.uid,
+      path: "/api/admin/smart-features/clear-logs",
+      details: `Cleared ${cleared} smart feature activity log record(s).`,
+    });
+    return res.json({ success: true, cleared });
+  }
+);
+
+app.put("/api/admin/smart-features/:featureId", requireAdminMiddleware, (req: AdminRequest, res) => {
+  const featureId = String(req.params.featureId || "").trim();
+  if (!isValidSmartFeatureId(featureId)) {
+    return res.status(400).json({ success: false, error: "Invalid smart feature ID." });
+  }
+  try {
+    const updated = updateAdminSmartFeature(
+      featureId,
+      req.body && typeof req.body === "object" ? req.body : {},
+      req.verifiedAdmin!.email
+    );
+    recordAdminAudit({
+      action: "SMART_FEATURE_CONFIG_UPDATED",
+      status: "success",
+      actorEmail: req.verifiedAdmin!.email,
+      actorUid: req.verifiedAdmin!.uid,
+      path: `/api/admin/smart-features/${featureId}`,
+      details: `${featureId}: enabled=${updated.enabled}, visible=${updated.showInUserSettings}, status=${updated.status}, tier=${updated.accessTier}, limit=${updated.dailyUsageLimit}, rollout=${updated.rolloutStage}/${updated.rolloutPercent}%, maintenance=${updated.maintenanceMode}`,
+    });
+    return res.json({ success: true, feature: updated });
+  } catch (err: any) {
+    return res.status(400).json({
+      success: false,
+      error: err?.message || "Failed to update smart feature config.",
+    });
+  }
+});
 
 // List All Masked Providers + Live Diagnostics (Strict Admin Only)
 app.get("/api/admin/providers", requireAdminMiddleware, (_req: AdminRequest, res) => {

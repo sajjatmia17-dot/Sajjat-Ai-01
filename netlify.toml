@@ -32,6 +32,16 @@
   status = 200
 
 [[redirects]]
+  from = "/api/smart-features"
+  to = "/.netlify/functions/ai-gateway"
+  status = 200
+
+[[redirects]]
+  from = "/api/smart-features/*"
+  to = "/.netlify/functions/ai-gateway"
+  status = 200
+
+[[redirects]]
   from = "/api/admin/*"
   to = "/.netlify/functions/ai-gateway"
   status = 200

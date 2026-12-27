@@ -16,6 +16,7 @@ import {
 import { SystemSettingsConfig } from "../../types";
 import { getBackendBaseUrl } from "../../api";
 import { subscribeToSystemSettings, saveSystemSettings } from "../../firebase";
+import { AdminSmartFeatures } from "./AdminSmartFeatures";
 
 export const AdminFeatureControl: React.FC = () => {
   const [settings, setSettings] = useState<SystemSettingsConfig>({
@@ -254,6 +255,9 @@ export const AdminFeatureControl: React.FC = () => {
           );
         })}
       </div>
+
+      {/* Centralized Smart Features Master Control (Added below existing switches without modifying them) */}
+      <AdminSmartFeatures />
     </div>
   );
 };

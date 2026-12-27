@@ -9,6 +9,11 @@ import {
   ProviderFeatureCapabilities,
   ProviderApiType,
   ProviderAuthMethod,
+  SmartFeatureId,
+  SmartFeatureConfig,
+  SmartFeatureGlobalControls,
+  SmartFeatureAccessResponse,
+  SmartFeatureAdminStateResponse,
 } from "./types";
 import { generateClientFallbackReply } from "./knowledge";
 import { getFirebaseAuthHeaders } from "./firebase";
@@ -878,5 +883,154 @@ export function getUniversalSearchDownloadUrl(rawUrl: string, fileName?: string)
   )}&name=${encodeURIComponent(safeName)}`;
 }
 
+// ============================================================================
+// Centralized Smart Features Master Control APIs
+// ============================================================================
 
+export async function fetchPublicSmartFeaturesApi(): Promise<{
+  success: boolean;
+  schemaVersion?: number;
+  globalControls?: SmartFeatureGlobalControls;
+  features?: Record<SmartFeatureId, SmartFeatureConfig>;
+  updatedAt?: string;
+}> {
+  try {
+    const res = await fetch(`${getBackendBaseUrl()}/api/smart-features/public`, {
+      cache: "no-store",
+    });
+    if (!res.ok) return { success: false };
+    return await res.json();
+  } catch {
+    return { success: false };
+  }
+}
 
+export async function checkSmartFeatureAccessApi(
+  featureId: SmartFeatureId,
+  options?: {
+    consentGiven?: { camera?: boolean; microphone?: boolean };
+    cameraFacing?: "user" | "environment";
+  }
+): Promise<SmartFeatureAccessResponse | null> {
+  try {
+    const authHeaders = await getFirebaseAuthHeaders();
+    const res = await fetch(`${getBackendBaseUrl()}/api/smart-features/${featureId}/check-access`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...authHeaders },
+      body: JSON.stringify(options || {}),
+    });
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function useSmartFeatureApi(
+  featureId: SmartFeatureId,
+  payload?: {
+    prompt?: string;
+    imageBase64?: string;
+    imageMimeType?: "image/jpeg" | "image/png" | "image/webp";
+    documentBase64?: string;
+    documentMimeType?: string;
+    fileName?: string;
+    mode?: string;
+    language?: "bn" | "en" | "both";
+    consentGiven?: { camera?: boolean; microphone?: boolean };
+    cameraFacing?: "user" | "environment";
+  }
+): Promise<SmartFeatureAccessResponse | null> {
+  try {
+    const authHeaders = await getFirebaseAuthHeaders();
+    const res = await fetch(`${getBackendBaseUrl()}/api/smart-features/${featureId}/use`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...authHeaders },
+      body: JSON.stringify(payload || {}),
+    });
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchAdminSmartFeaturesApi(
+  limit = 200
+): Promise<SmartFeatureAdminStateResponse | null> {
+  try {
+    const authHeaders = await getFirebaseAuthHeaders();
+    const res = await fetch(`${getBackendBaseUrl()}/api/admin/smart-features?limit=${limit}`, {
+      headers: authHeaders,
+      cache: "no-store",
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function updateAdminSmartFeatureApi(
+  featureId: SmartFeatureId,
+  patch: Partial<SmartFeatureConfig>
+): Promise<{ success: boolean; feature?: SmartFeatureConfig; error?: string }> {
+  try {
+    const authHeaders = await getFirebaseAuthHeaders();
+    const res = await fetch(`${getBackendBaseUrl()}/api/admin/smart-features/${featureId}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", ...authHeaders },
+      body: JSON.stringify(patch),
+    });
+    return await res.json();
+  } catch (err: any) {
+    return { success: false, error: err?.message || "Network error" };
+  }
+}
+
+export async function updateAdminSmartFeatureGlobalApi(
+  patch: Partial<SmartFeatureGlobalControls>
+): Promise<{ success: boolean; globalControls?: SmartFeatureGlobalControls; error?: string }> {
+  try {
+    const authHeaders = await getFirebaseAuthHeaders();
+    const res = await fetch(`${getBackendBaseUrl()}/api/admin/smart-features/global`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", ...authHeaders },
+      body: JSON.stringify(patch),
+    });
+    return await res.json();
+  } catch (err: any) {
+    return { success: false, error: err?.message || "Network error" };
+  }
+}
+
+export async function bulkToggleAdminSmartFeaturesApi(
+  enabled: boolean
+): Promise<{ success: boolean; updatedCount?: number; enabled?: boolean; error?: string }> {
+  try {
+    const authHeaders = await getFirebaseAuthHeaders();
+    const res = await fetch(`${getBackendBaseUrl()}/api/admin/smart-features/bulk`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...authHeaders },
+      body: JSON.stringify({ enabled }),
+    });
+    return await res.json();
+  } catch (err: any) {
+    return { success: false, error: err?.message || "Network error" };
+  }
+}
+
+export async function clearAdminSmartFeatureLogsApi(): Promise<{
+  success: boolean;
+  cleared?: number;
+}> {
+  try {
+    const authHeaders = await getFirebaseAuthHeaders();
+    const res = await fetch(`${getBackendBaseUrl()}/api/admin/smart-features/clear-logs`, {
+      method: "POST",
+      headers: authHeaders,
+    });
+    if (!res.ok) return { success: false };
+    return await res.json();
+  } catch {
+    return { success: false };
+  }
+}

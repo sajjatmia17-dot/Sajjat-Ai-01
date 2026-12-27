@@ -9,6 +9,7 @@ coverage/
 .sajjat-providers.json
 .sajjat-admin-passcode.json
 .sajjat-resource-integrity.json
+.sajjat-smart-features.json
 # Android Keystores, signing secrets, and local IDE configs
 *.jks
 *.keystore

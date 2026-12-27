@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { generateAiImageApi, editAiImageApi } from "../api";
 import { applySajjatAiWatermark, downloadWatermarkedImage } from "../utils/imageWatermark";
+import { formatPublicModelBrand } from "../utils/aiBranding";
 import { SystemSettingsConfig } from "../types";
 
 interface ImageGeneratorModalProps {
@@ -676,7 +677,7 @@ export const ImageGeneratorModal: React.FC<ImageGeneratorModalProps> = ({
                         </div>
                       </div>
                       <div className="text-[11px] text-slate-400 pt-1 flex flex-wrap items-center justify-between font-sans border-t border-slate-800/60 mt-1">
-                        <span>MODEL: <strong className="text-indigo-300 font-mono">{generatedImage.debugInfo.modelUsed}</strong></span>
+                        <span>MODEL: <strong className="text-indigo-300 font-mono">{formatPublicModelBrand(generatedImage.debugInfo.modelUsed)}</strong></span>
                         <span>API STATUS: <strong className="text-emerald-400 font-mono">{generatedImage.debugInfo.apiStatus}</strong></span>
                       </div>
                     </div>

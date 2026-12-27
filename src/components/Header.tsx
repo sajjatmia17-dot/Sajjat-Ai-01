@@ -5,7 +5,6 @@ import {
   User, 
   LogIn, 
   Menu, 
-  Plus,
   CheckCircle2,
   Sparkles,
   Bell,
@@ -98,13 +97,13 @@ export const Header: React.FC<HeaderProps> = ({
   };
 
   return (
-    <header className="h-15 border-b border-slate-800/80 bg-slate-900/95 backdrop-blur-md px-3 sm:px-4 flex items-center justify-between sticky top-0 z-30 transition-colors">
+    <header className="w-full max-w-full h-15 border-b border-slate-800/80 bg-slate-900/95 backdrop-blur-md px-2.5 sm:px-4 flex items-center justify-between gap-2 sticky top-0 z-30 transition-colors overflow-x-clip">
       {/* Left: Sidebar ☰ Toggle & Logo / Name */}
-      <div className="flex items-center gap-2 sm:gap-3">
+      <div className="flex items-center gap-1.5 sm:gap-3 min-w-0">
         <button
           id="toggle-sidebar-btn"
           onClick={onToggleSidebar}
-          className="p-2 rounded-xl text-slate-300 hover:text-white hover:bg-slate-800/90 border border-slate-800 transition-all active:scale-95 cursor-pointer"
+          className="p-2 rounded-xl text-slate-300 hover:text-white hover:bg-slate-800/90 border border-slate-800 transition-all active:scale-95 cursor-pointer shrink-0"
           title="মেনু ও চ্যাট হিস্টোরি (Menu & History)"
         >
           <Menu className="w-5 h-5" />
@@ -113,12 +112,12 @@ export const Header: React.FC<HeaderProps> = ({
         {/* Logo and Name */}
         <div 
           onClick={handleLogoClick}
-          className="flex items-center gap-2 sm:gap-2.5 cursor-pointer select-none group relative active:scale-95 transition-transform shrink-0"
+          className="flex items-center gap-1.5 sm:gap-2.5 cursor-pointer select-none group relative active:scale-95 transition-transform min-w-0"
           title={`${brandName} - নতুন চ্যাট`}
         >
           <div className="relative shrink-0">
-            <div className={`w-9 h-9 sm:w-10 sm:h-10 rounded-2xl bg-gradient-to-tr ${themeGradient} p-0.5 shadow-md shadow-indigo-500/20 flex items-center justify-center group-hover:shadow-indigo-500/40 transition-shadow`}>
-              <div className="w-full h-full bg-slate-900 rounded-[14px] flex items-center justify-center">
+            <div className={`w-8 h-8 sm:w-10 sm:h-10 rounded-xl sm:rounded-2xl bg-gradient-to-tr ${themeGradient} p-0.5 shadow-md shadow-indigo-500/20 flex items-center justify-center group-hover:shadow-indigo-500/40 transition-shadow`}>
+              <div className="w-full h-full bg-slate-900 rounded-[10px] sm:rounded-[14px] flex items-center justify-center">
                 {renderAvatarIcon()}
               </div>
             </div>
@@ -128,47 +127,37 @@ export const Header: React.FC<HeaderProps> = ({
             />
           </div>
 
-          <div className="flex items-center gap-1.5">
-            <h1 className="text-base sm:text-lg font-bold tracking-tight text-white flex items-center leading-none whitespace-nowrap">
-              <span>{brandName}</span>
+          <div className="flex items-center gap-1.5 min-w-0">
+            <h1 className="text-sm sm:text-lg font-bold tracking-tight text-white flex items-center leading-none whitespace-nowrap truncate">
+              <span className="truncate">{brandName}</span>
             </h1>
           </div>
         </div>
 
-        {/* Live Call Pill Button (Screenshot Match) */}
+        {/* Live Call Pill Button (Preserved Intact) */}
         {onStartVoiceCall && (
           <button
             onClick={onStartVoiceCall}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-cyan-950/70 hover:bg-cyan-900/80 border border-cyan-500/40 text-cyan-300 text-xs font-semibold shadow-sm shadow-cyan-500/10 transition-all active:scale-95 cursor-pointer"
+            className="flex items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 py-1 rounded-full bg-cyan-950/70 hover:bg-cyan-900/80 border border-cyan-500/40 text-cyan-300 text-xs font-semibold shadow-sm shadow-cyan-500/10 transition-all active:scale-95 cursor-pointer shrink-0"
             title="Sajjat AI-এর সাথে সরাসরি ভয়েস কল করুন"
           >
-            <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse" />
-            <PhoneCall className="w-3.5 h-3.5 text-cyan-400" />
+            <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse shrink-0" />
+            <PhoneCall className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
           </button>
         )}
       </div>
 
       {/* Right Controls */}
-      <div className="flex items-center gap-1.5 sm:gap-2">
-        {/* + New Chat Button */}
-        <button
-          onClick={onNewChat}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow-sm shadow-indigo-600/20 transition-all active:scale-95 cursor-pointer"
-          title="নতুন চ্যাট শুরু করুন"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          <span className="hidden xs:inline">নতুন চ্যাট</span>
-        </button>
-
+      <div className="flex items-center gap-1 sm:gap-2 shrink-0">
         {/* 💎 Premium Activation Button */}
         {systemSettings?.aiLimitSystemEnabled && (
           <button
             onClick={onOpenPremium}
-            className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 text-xs font-bold shadow-sm shadow-amber-500/20 transition-all active:scale-95 cursor-pointer"
+            className="flex items-center gap-1 px-2 sm:px-2.5 py-1.5 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 text-xs font-bold shadow-sm shadow-amber-500/20 transition-all active:scale-95 cursor-pointer shrink-0 whitespace-nowrap"
             title="💎 প্রিমিয়াম প্যাকেজ ও আনলিমিটেড এআই উত্তর"
           >
-            <Star className="w-3.5 h-3.5 fill-slate-950 text-slate-950" />
-            <span>প্রিমিয়াম</span>
+            <Star className="w-3.5 h-3.5 fill-slate-950 text-slate-950 shrink-0" />
+            <span className="hidden min-[400px]:inline">প্রিমিয়াম</span>
           </button>
         )}
 
@@ -199,10 +188,10 @@ export const Header: React.FC<HeaderProps> = ({
 
         {/* User Profile / Auth */}
         {user ? (
-          <div className="flex items-center gap-1 bg-slate-800 p-0.5 rounded-xl border border-slate-700/60">
+          <div className="flex items-center gap-1 bg-slate-800 p-0.5 rounded-xl border border-slate-700/60 shrink-0">
             <button
               onClick={() => onOpenModal("profile")}
-              className="flex items-center gap-1.5 px-2 py-1 hover:bg-slate-700/60 rounded-lg transition-colors cursor-pointer"
+              className="flex items-center gap-1.5 px-1.5 sm:px-2 py-1 hover:bg-slate-700/60 rounded-lg transition-colors cursor-pointer shrink-0"
               title="প্রোফাইল ক্লিক করুন"
             >
               <div className="w-5 h-5 rounded-md bg-indigo-600 flex items-center justify-center text-white text-[10px] font-bold overflow-hidden shrink-0">
@@ -221,7 +210,7 @@ export const Header: React.FC<HeaderProps> = ({
                 onClick={() => {
                   onLogout();
                 }}
-                className="p-1 text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 rounded-lg transition-colors cursor-pointer"
+                className="p-1 text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 rounded-lg transition-colors cursor-pointer shrink-0"
                 title="লগআউট করুন"
               >
                 <LogOut className="w-3.5 h-3.5" />
@@ -231,10 +220,10 @@ export const Header: React.FC<HeaderProps> = ({
         ) : (
           <button
             onClick={() => onOpenModal("auth")}
-            className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-750 border border-slate-700/60 text-xs font-medium text-slate-200 transition-colors cursor-pointer"
+            className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700/60 text-xs font-medium text-slate-200 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
             title="লগইন"
           >
-            <LogIn className="w-3.5 h-3.5 text-indigo-400" />
+            <LogIn className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
             <span className="hidden sm:inline">লগইন</span>
           </button>
         )}

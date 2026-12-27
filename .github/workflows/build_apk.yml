@@ -11,11 +11,14 @@ on:
       - main
   workflow_dispatch:
     inputs:
-      require_signed_release:
-        description: 'Fail if release signing secrets are missing'
-        required: false
-        type: boolean
-        default: false
+      action:
+        description: 'Action: build_release (default) or generate_keystore (one-time)'
+        required: true
+        type: choice
+        default: build_release
+        options:
+          - build_release
+          - generate_keystore
 
 permissions:
   contents: read
@@ -25,8 +28,205 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # ==========================================================================
+  # One-Time Mobile-Friendly Cloud Release Keystore Generator
+  # - Runs ONLY when manually triggered with action = generate_keystore
+  # - Never commits keystore or passwords into the repository
+  # - Never prints passwords to logs
+  # - Uploads RELEASE_KEYSTORE_BASE64 & RELEASE_CERT_SHA256 directly to GitHub
+  #   Secrets using a temporary fine-grained token (KEYSTORE_SECRET_WRITER_TOKEN)
+  # - Saves an AES-256 encrypted backup (.jks.enc) for 7 days
+  # ==========================================================================
+  generate_keystore:
+    name: One-Time Secure Keystore Setup
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.action == 'generate_keystore'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production-release
+    permissions:
+      contents: read
+
+    steps:
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Validate Required Secrets & Prevent Overwriting Existing Keystore
+        env:
+          EXISTING_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+          WRITER_TOKEN: ${{ secrets.KEYSTORE_SECRET_WRITER_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "${EXISTING_KEYSTORE_B64:-}" ]; then
+            echo "::error::RELEASE_KEYSTORE_BASE64 is already configured! Refusing to overwrite your existing signing key (losing it breaks app updates)."
+            {
+              echo "### Keystore Already Configured"
+              echo "A \`RELEASE_KEYSTORE_BASE64\` secret already exists. Generation was safely stopped to protect your existing signing identity."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          MISSING=""
+          [ -n "${SIGNING_STORE_PASSWORD:-}" ] || MISSING="$MISSING SIGNING_STORE_PASSWORD"
+          [ -n "${SIGNING_KEY_ALIAS:-}" ] || MISSING="$MISSING SIGNING_KEY_ALIAS"
+          [ -n "${SIGNING_KEY_PASSWORD:-}" ] || MISSING="$MISSING SIGNING_KEY_PASSWORD"
+          [ -n "${WRITER_TOKEN:-}" ] || MISSING="$MISSING KEYSTORE_SECRET_WRITER_TOKEN"
+
+          if [ -n "$MISSING" ]; then
+            echo "::error::Missing required GitHub Secrets for one-time keystore generation:$MISSING"
+            {
+              echo "### Setup Required (One-Time Keystore Generation)"
+              echo "Add these secrets in **GitHub → Settings → Secrets and variables → Actions** from Mobile Chrome, then re-run this action:"
+              for s in $MISSING; do
+                echo "- \`$s\`"
+              done
+              echo ""
+              echo "Notes:"
+              echo "- \`SIGNING_STORE_PASSWORD\` and \`SIGNING_KEY_PASSWORD\`: strong password (min 8 characters)."
+              echo "- \`SIGNING_KEY_ALIAS\`: e.g. \`sajjat-ai-release\`."
+              echo "- \`KEYSTORE_SECRET_WRITER_TOKEN\`: temporary Fine-grained GitHub Token with **Secrets: Read and write** on this private repo only. Delete the token right after this job succeeds."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          if [ "${#SIGNING_STORE_PASSWORD}" -lt 6 ] || [ "${#SIGNING_KEY_PASSWORD}" -lt 6 ]; then
+            echo "::error::Keystore and key passwords must be at least 6 characters long (8+ strongly recommended)."
+            exit 1
+          fi
+
+      - name: Generate Release Keystore, Store Secrets via API & Create Encrypted Backup
+        env:
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+          WRITER_TOKEN: ${{ secrets.KEYSTORE_SECRET_WRITER_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_PATH="$RUNNER_TEMP/sajjat-release.jks"
+          B64_PATH="$RUNNER_TEMP/sajjat-release.b64"
+          mkdir -p keystore-backup
+
+          keytool -genkeypair \
+            -keystore "$KEYSTORE_PATH" \
+            -storetype JKS \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -alias "$SIGNING_KEY_ALIAS" \
+            -dname "CN=Sajjat Ai, O=Sajjat Ai, C=BD" \
+            -storepass:env SIGNING_STORE_PASSWORD \
+            -keypass:env SIGNING_KEY_PASSWORD
+
+          chmod 600 "$KEYSTORE_PATH"
+
+          CERT_FP=$(keytool -list -v -keystore "$KEYSTORE_PATH" -storepass:env SIGNING_STORE_PASSWORD -alias "$SIGNING_KEY_ALIAS" 2>/dev/null \
+            | grep -m1 "SHA256:" | sed 's/.*SHA256:[[:space:]]*//' | tr -d ':' | tr '[:lower:]' '[:upper:]')
+
+          if [ -z "$CERT_FP" ]; then
+            echo "::error::Failed to extract SHA-256 fingerprint from newly generated keystore."
+            exit 1
+          fi
+
+          base64 -w 0 "$KEYSTORE_PATH" > "$B64_PATH"
+          chmod 600 "$B64_PATH"
+
+          # Create AES-256-CBC PBKDF2 encrypted offline backup (encrypted with SIGNING_STORE_PASSWORD)
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+            -in "$KEYSTORE_PATH" \
+            -out "keystore-backup/sajjat-release.jks.enc" \
+            -pass env:SIGNING_STORE_PASSWORD
+
+          sha256sum "keystore-backup/sajjat-release.jks.enc" > "keystore-backup/SHA256SUMS.txt"
+
+          # Encrypt and upload RELEASE_KEYSTORE_BASE64 + RELEASE_CERT_SHA256 directly to GitHub Actions Secrets
+          python3 -m pip install --quiet pynacl
+          export B64_PATH CERT_FP
+          python3 - <<'PY'
+          import base64, json, os, urllib.request
+          from nacl import encoding, public
+
+          repo = os.environ["REPO"]
+          token = os.environ["WRITER_TOKEN"]
+          b64_value = open(os.environ["B64_PATH"], "r", encoding="utf-8").read().strip()
+          cert_fp = os.environ["CERT_FP"].strip()
+
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "Content-Type": "application/json",
+              "User-Agent": "sajjat-ai-keystore-setup",
+          }
+
+          def api_req(method, path, body=None):
+              url = f"https://api.github.com/repos/{repo}{path}"
+              data = json.dumps(body).encode("utf-8") if body is not None else None
+              req = urllib.request.Request(url, data=data, headers=headers, method=method)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  raw = resp.read()
+                  return json.loads(raw.decode("utf-8")) if raw else {}
+
+          pk = api_req("GET", "/actions/secrets/public-key")
+          public_key = public.PublicKey(pk["key"].encode("utf-8"), encoding.Base64Encoder())
+          box = public.SealedBox(public_key)
+
+          def put_secret(name, value):
+              encrypted = base64.b64encode(box.encrypt(value.encode("utf-8"))).decode("utf-8")
+              api_req(
+                  "PUT",
+                  f"/actions/secrets/{name}",
+                  {"encrypted_value": encrypted, "key_id": pk["key_id"]},
+              )
+              print(f"Uploaded GitHub Actions secret: {name}")
+
+          put_secret("RELEASE_KEYSTORE_BASE64", b64_value)
+          put_secret("RELEASE_CERT_SHA256", cert_fp)
+          PY
+
+          cat <<EOF > keystore-backup/KEYSTORE_INFO.txt
+          Package Name: com.sajjat.ai
+          Key Alias: $SIGNING_KEY_ALIAS
+          Certificate SHA-256: $CERT_FP
+          Backup File: sajjat-release.jks.enc (AES-256-CBC PBKDF2, encrypted with your SIGNING_STORE_PASSWORD)
+          IMPORTANT: Download this encrypted backup to your Google Drive / safe offline storage, then DELETE KEYSTORE_SECRET_WRITER_TOKEN from GitHub Secrets & Tokens.
+          EOF
+
+          {
+            echo "### Release Keystore Created & Saved Securely"
+            echo "- **GitHub Secrets Updated**: \`RELEASE_KEYSTORE_BASE64\`, \`RELEASE_CERT_SHA256\`"
+            echo "- **Certificate SHA-256**: \`$CERT_FP\`"
+            echo "- **Encrypted Backup Artifact**: \`sajjat-ai-encrypted-keystore-backup\` (7-day retention)"
+            echo ""
+            echo "### Required Cleanup (Mobile Chrome)"
+            echo "1. Download the \`sajjat-ai-encrypted-keystore-backup\` artifact to your Google Drive / phone safe folder."
+            echo "2. Delete your temporary \`KEYSTORE_SECRET_WRITER_TOKEN\` secret and revoke the token in GitHub Developer Settings."
+            echo "3. Now run this workflow again with \`action = build_release\` (or create a \`v1.0\` tag) to build your Signed Release APK & AAB."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Wipe Temporary Unencrypted Keystore Files
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/sajjat-release.jks" "$RUNNER_TEMP/sajjat-release.b64" "$RUNNER_TEMP/nacl-venv"
+
+      - name: Upload AES-256 Encrypted Keystore Backup (7 Days)
+        uses: actions/upload-artifact@v4
+        with:
+          name: sajjat-ai-encrypted-keystore-backup
+          retention-days: 7
+          path: keystore-backup/
+
+  # ==========================================================================
+  # Main Secure Cloud Build, Sign, Verify & Artifact Pipeline
+  # ==========================================================================
   build_and_verify:
     name: Build, Sign & Verify Integrity
+    if: github.event_name != 'workflow_dispatch' || github.event.inputs.action != 'generate_keystore'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -60,6 +260,80 @@ jobs:
           fi
           echo "app/google-services.json verified."
 
+      - name: Verify Signing Secrets & Extract Release Keystore SHA-256
+        id: keystore
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+          SECRET_RELEASE_CERT_SHA256: ${{ secrets.RELEASE_CERT_SHA256 }}
+          EXPECTED_RESOURCES_ARSC_SHA256: ${{ secrets.EXPECTED_RESOURCES_ARSC_SHA256 }}
+        run: |
+          set -euo pipefail
+
+          MISSING=""
+          [ -n "${RELEASE_KEYSTORE_BASE64:-}" ] || MISSING="$MISSING RELEASE_KEYSTORE_BASE64"
+          [ -n "${SIGNING_STORE_PASSWORD:-}" ] || MISSING="$MISSING SIGNING_STORE_PASSWORD"
+          [ -n "${SIGNING_KEY_ALIAS:-}" ] || MISSING="$MISSING SIGNING_KEY_ALIAS"
+          [ -n "${SIGNING_KEY_PASSWORD:-}" ] || MISSING="$MISSING SIGNING_KEY_PASSWORD"
+
+          if [ -n "$MISSING" ]; then
+            echo "::error::Signed Release Build stopped! Missing required GitHub Secrets:$MISSING. See MOBILE_CHROME_RELEASE_GUIDE.md for setup instructions."
+            {
+              echo "### Signed Build Stopped — Signing Secrets Missing"
+              echo "To protect **Sajjat Ai** (\`com.sajjat.ai\`), this workflow stops instead of producing an unsigned APK."
+              echo ""
+              echo "**Missing GitHub Secrets:**"
+              for s in $MISSING; do
+                echo "- \`$s\`"
+              done
+              echo ""
+              echo "**Mobile Chrome Setup (No Laptop Required):**"
+              echo "1. Open **GitHub → Settings → Secrets and variables → Actions**."
+              echo "2. Add \`SIGNING_STORE_PASSWORD\`, \`SIGNING_KEY_ALIAS\`, \`SIGNING_KEY_PASSWORD\`, and temporary \`KEYSTORE_SECRET_WRITER_TOKEN\`."
+              echo "3. Open **Actions → Secure Build Android APK & AAB → Run workflow** and select **\`generate_keystore\`** (runs once safely in GitHub Cloud)."
+              echo "4. After it finishes, delete \`KEYSTORE_SECRET_WRITER_TOKEN\` and re-run with **\`build_release\`** (or push a \`v*\` tag)."
+              echo ""
+              echo "Full Bengali guide: \`MOBILE_CHROME_RELEASE_GUIDE.md\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          if [ -n "${EXPECTED_RESOURCES_ARSC_SHA256:-}" ]; then
+            echo "EXPECTED_RESOURCES_ARSC_SHA256=$EXPECTED_RESOURCES_ARSC_SHA256" >> "$GITHUB_ENV"
+          fi
+
+          KEYSTORE_PATH="$RUNNER_TEMP/sajjat-release-signing.jks"
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+          echo "SIGNING_STORE_FILE=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+          echo "REQUIRE_RELEASE_SIGNING=true" >> "$GITHUB_ENV"
+          echo "HAS_SIGNING=true" >> "$GITHUB_OUTPUT"
+
+          CERT_FP=$(keytool -list -v -keystore "$KEYSTORE_PATH" -storepass:env SIGNING_STORE_PASSWORD -alias "$SIGNING_KEY_ALIAS" 2>/dev/null \
+            | grep -m1 "SHA256:" | sed 's/.*SHA256:[[:space:]]*//' | tr -d ':' | tr '[:lower:]' '[:upper:]')
+
+          if [ -z "$CERT_FP" ]; then
+            echo "::error::Failed to extract SHA-256 fingerprint from release keystore. Verify SIGNING_STORE_PASSWORD and SIGNING_KEY_ALIAS."
+            exit 1
+          fi
+
+          if [ -n "${SECRET_RELEASE_CERT_SHA256:-}" ]; then
+            NORM_SECRET=$(printf '%s' "$SECRET_RELEASE_CERT_SHA256" | tr -d ':' | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
+            if [ "$NORM_SECRET" != "$CERT_FP" ]; then
+              echo "::error::Release keystore SHA-256 mismatch against RELEASE_CERT_SHA256 secret!"
+              exit 1
+            fi
+          fi
+
+          echo "RELEASE_CERT_SHA256=$CERT_FP" >> "$GITHUB_ENV"
+          echo "CERT_SHA256=$CERT_FP" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Release Signing Certificate Fingerprint"
+            echo "- **SHA-256**: \`$CERT_FP\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Create Original Source Backup Archive
         run: |
           mkdir -p security-artifacts
@@ -76,74 +350,12 @@ jobs:
             --exclude='*.p12' \
             app build.gradle.kts settings.gradle.kts gradle.properties gradle \
             .github/workflows/build_apk.yml .github/CODEOWNERS \
-            database.rules.json server server.ts scripts 2>/dev/null || true
+            database.rules.json server server.ts scripts \
+            SECURITY_RELEASE_GUIDE.md MOBILE_CHROME_RELEASE_GUIDE.md 2>/dev/null || true
           sha256sum security-artifacts/source-backup.tar.gz > security-artifacts/source-backup.sha256
           cat security-artifacts/source-backup.sha256
 
-      - name: Prepare Release Keystore & Extract SHA-256 Fingerprint
-        id: keystore
-        env:
-          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
-          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
-          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
-          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
-          SECRET_RELEASE_CERT_SHA256: ${{ secrets.RELEASE_CERT_SHA256 }}
-          EXPECTED_RESOURCES_ARSC_SHA256: ${{ secrets.EXPECTED_RESOURCES_ARSC_SHA256 }}
-          IS_TAG_RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
-          INPUT_REQUIRE_SIGNING: ${{ inputs.require_signed_release }}
-        run: |
-          set -euo pipefail
-          REQUIRE_SIGNING="false"
-          if [ "$IS_TAG_RELEASE" = "true" ] || [ "$INPUT_REQUIRE_SIGNING" = "true" ]; then
-            REQUIRE_SIGNING="true"
-          fi
-          echo "REQUIRE_RELEASE_SIGNING=$REQUIRE_SIGNING" >> "$GITHUB_ENV"
-
-          if [ -n "${EXPECTED_RESOURCES_ARSC_SHA256:-}" ]; then
-            echo "EXPECTED_RESOURCES_ARSC_SHA256=$EXPECTED_RESOURCES_ARSC_SHA256" >> "$GITHUB_ENV"
-          fi
-
-          if [ -n "${RELEASE_KEYSTORE_BASE64:-}" ] && [ -n "${SIGNING_STORE_PASSWORD:-}" ] && [ -n "${SIGNING_KEY_ALIAS:-}" ] && [ -n "${SIGNING_KEY_PASSWORD:-}" ]; then
-            KEYSTORE_PATH="$RUNNER_TEMP/sajjat-release-signing.jks"
-            printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
-            chmod 600 "$KEYSTORE_PATH"
-            echo "SIGNING_STORE_FILE=$KEYSTORE_PATH" >> "$GITHUB_ENV"
-            echo "HAS_SIGNING=true" >> "$GITHUB_OUTPUT"
-
-            # Extract SHA-256 certificate fingerprint automatically using keytool
-            CERT_FP=$(keytool -list -v -keystore "$KEYSTORE_PATH" -storepass "$SIGNING_STORE_PASSWORD" -alias "$SIGNING_KEY_ALIAS" 2>/dev/null \
-              | grep -m1 "SHA256:" | sed 's/.*SHA256:[[:space:]]*//' | tr -d ':' | tr '[:lower:]' '[:upper:]')
-
-            if [ -z "$CERT_FP" ]; then
-              echo "::error::Failed to extract SHA-256 fingerprint from release keystore."
-              exit 1
-            fi
-
-            if [ -n "${SECRET_RELEASE_CERT_SHA256:-}" ]; then
-              NORM_SECRET=$(printf '%s' "$SECRET_RELEASE_CERT_SHA256" | tr -d ':' | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
-              if [ "$NORM_SECRET" != "$CERT_FP" ]; then
-                echo "::error::Release keystore SHA-256 mismatch against RELEASE_CERT_SHA256 secret!"
-                exit 1
-              fi
-            fi
-
-            echo "RELEASE_CERT_SHA256=$CERT_FP" >> "$GITHUB_ENV"
-            echo "CERT_SHA256=$CERT_FP" >> "$GITHUB_OUTPUT"
-            {
-              echo "### Release Signing Certificate Fingerprint"
-              echo "- **SHA-256**: \`$CERT_FP\`"
-            } >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "HAS_SIGNING=false" >> "$GITHUB_OUTPUT"
-            echo "CERT_SHA256=CONFIGURE_IN_CI_OR_KEYSTORE" >> "$GITHUB_OUTPUT"
-            if [ "$REQUIRE_SIGNING" = "true" ]; then
-              echo "::error::Release signing secrets are required for tagged/signed release builds."
-              exit 1
-            fi
-            echo "::warning::Release signing secrets not configured yet — building unsigned release artifacts for audit only."
-          fi
-
-      - name: Run Release Build, Bundle & resources.arsc Integrity Verification
+      - name: Run Signed Release Build, Bundle & resources.arsc Integrity Verification
         env:
           SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
           SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
@@ -158,9 +370,8 @@ jobs:
           echo "Using Gradle runner: $GRADLE_CMD"
           $GRADLE_CMD assembleRelease bundleRelease verifyAndBackupResourcesArsc --no-daemon --stacktrace
 
-      - name: Verify APK Signatures (apksigner) & Generate Security Manifest
+      - name: Enforce APK Signature v2/v3 Verification & Build Security Manifest
         env:
-          HAS_SIGNING: ${{ steps.keystore.outputs.HAS_SIGNING }}
           CERT_SHA256: ${{ steps.keystore.outputs.CERT_SHA256 }}
           GIT_SHA: ${{ github.sha }}
           GIT_REF: ${{ github.ref }}
@@ -168,7 +379,6 @@ jobs:
           set -euo pipefail
           mkdir -p security-artifacts
 
-          # Locate latest Android build-tools apksigner
           APKSIGNER=""
           if [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME/build-tools" ]; then
             LATEST_BT=$(ls -1 "$ANDROID_HOME/build-tools" | sort -V | tail -n 1 || true)
@@ -177,20 +387,37 @@ jobs:
             fi
           fi
 
-          SIGNED_VERIFIED="false"
-          if [ "$HAS_SIGNING" = "true" ]; then
-            if [ -z "$APKSIGNER" ]; then
-              echo "::error::apksigner not found in ANDROID_HOME/build-tools."
-              exit 1
-            fi
-            for apk in app/build/outputs/apk/release/*.apk; do
-              echo "Verifying APK signature: $apk"
-              "$APKSIGNER" verify --verbose --print-certs "$apk"
-            done
-            SIGNED_VERIFIED="true"
+          if [ -z "$APKSIGNER" ]; then
+            echo "::error::apksigner not found in ANDROID_HOME/build-tools."
+            exit 1
           fi
 
-          # Generate SHA-256 checksums for built APKs, AABs, and resources.arsc backups
+          V2_VERIFIED="false"
+          V3_VERIFIED="false"
+          for apk in app/build/outputs/apk/release/*.apk; do
+            echo "Verifying APK Signature (v2/v3): $apk"
+            VERIFY_OUT="$("$APKSIGNER" verify --verbose --print-certs "$apk")"
+            echo "$VERIFY_OUT"
+
+            printf '%s\n' "$VERIFY_OUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" || {
+              echo "::error::APK Signature Scheme v2 verification FAILED for $apk!"
+              exit 1
+            }
+            printf '%s\n' "$VERIFY_OUT" | grep -q "Verified using v3 scheme (APK Signature Scheme v3): true" || {
+              echo "::error::APK Signature Scheme v3 verification FAILED for $apk!"
+              exit 1
+            }
+
+            ACTUAL_CERT="$(printf '%s\n' "$VERIFY_OUT" | grep -m1 "certificate SHA-256 digest:" | sed 's/.*digest:[[:space:]]*//' | tr -d ':' | tr '[:lower:]' '[:upper:]')"
+            if [ "$ACTUAL_CERT" != "$CERT_SHA256" ]; then
+              echo "::error::APK signer certificate SHA-256 ($ACTUAL_CERT) does not match Release Keystore ($CERT_SHA256)!"
+              exit 1
+            fi
+
+            V2_VERIFIED="true"
+            V3_VERIFIED="true"
+          done
+
           : > security-artifacts/SHA256SUMS.txt
           for f in app/build/outputs/apk/release/*.apk app/build/outputs/bundle/release/*.aab app/build/security/backup/*; do
             if [ -f "$f" ]; then
@@ -198,7 +425,6 @@ jobs:
             fi
           done
 
-          # Copy resources.arsc manifest and backup files
           if [ -f "app/build/security/resources_arsc_manifest.json" ]; then
             cp app/build/security/resources_arsc_manifest.json security-artifacts/
           fi
@@ -206,7 +432,7 @@ jobs:
             cp -r app/build/security/backup security-artifacts/resources-arsc-backup
           fi
 
-          # Build unified JSON security manifest safely with Python
+          export V2_VERIFIED V3_VERIFIED
           python3 - <<'PY'
           import hashlib, json, os, pathlib, datetime
 
@@ -235,8 +461,9 @@ jobs:
               "gitRef": os.environ.get("GIT_REF", ""),
               "gitSha": os.environ.get("GIT_SHA", ""),
               "builtAtUtc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-              "signatureVerified": os.environ.get("HAS_SIGNING") == "true",
-              "releaseCertSha256": os.environ.get("CERT_SHA256", "CONFIGURE_IN_CI_OR_KEYSTORE"),
+              "signatureSchemeV2Verified": os.environ.get("V2_VERIFIED") == "true",
+              "signatureSchemeV3Verified": os.environ.get("V3_VERIFIED") == "true",
+              "releaseCertSha256": os.environ.get("CERT_SHA256", ""),
               "apks": apks,
               "aabs": aabs,
               "resourcesArsc": arsc_manifest,
@@ -247,10 +474,12 @@ jobs:
           PY
 
           {
-            echo "### Build Security Verification"
-            echo "- **Signature Verified (\`apksigner\`)**: \`$SIGNED_VERIFIED\`"
-            echo "- **Checksums**: Generated in \`security-artifacts/SHA256SUMS.txt\`"
-            echo "- **Manifest**: Generated in \`security-artifacts/build_security_manifest.json\`"
+            echo "### Build Security Verification Passed"
+            echo "- **APK Signature v2**: \`$V2_VERIFIED\`"
+            echo "- **APK Signature v3**: \`$V3_VERIFIED\`"
+            echo "- **Release Cert SHA-256**: \`$CERT_SHA256\`"
+            echo "- **Manifest**: \`security-artifacts/build_security_manifest.json\`"
+            echo "- **Checksums**: \`security-artifacts/SHA256SUMS.txt\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Remove Temporary Keystore File
@@ -258,7 +487,7 @@ jobs:
         run: |
           rm -f "$RUNNER_TEMP/sajjat-release-signing.jks"
 
-      - name: Upload Release APK & AAB Artifacts
+      - name: Upload Signed Release APK & AAB Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: sajjat-ai-release-artifacts
@@ -267,7 +496,7 @@ jobs:
             app/build/outputs/apk/release/*.apk
             app/build/outputs/bundle/release/*.aab
 
-      - name: Upload Security Manifest & Backups
+      - name: Upload Security Manifest, resources.arsc Backup & Source Archive
         uses: actions/upload-artifact@v4
         with:
           name: sajjat-ai-security-backups

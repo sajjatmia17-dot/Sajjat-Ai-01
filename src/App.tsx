@@ -18,6 +18,7 @@ import { HtmlViewerModal } from "./components/HtmlViewerModal";
 import { AudioPlayerDock } from "./components/AudioPlayerDock";
 import { AdminLoginModal } from "./components/AdminLoginModal";
 import { AdminPanel } from "./components/AdminPanel";
+import { PermissionOnboardingModal, PERMISSION_ONBOARDING_KEY } from "./components/PermissionOnboardingModal";
 import { 
   UserProfile, 
   ChatSession, 
@@ -103,6 +104,13 @@ export default function App() {
   const [verifiedAdminUser, setVerifiedAdminUser] = useState<UserProfile | null>(null);
   const [adminDeniedMessage, setAdminDeniedMessage] = useState<string | null>(null);
   const [aiCapabilities, setAiCapabilities] = useState<PublicAiCapabilities | null>(null);
+  const [showPermissionOnboarding, setShowPermissionOnboarding] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(PERMISSION_ONBOARDING_KEY) !== "1";
+    } catch {
+      return false;
+    }
+  });
 
   const refreshAiCapabilities = useCallback(() => {
     fetchPublicAiCapabilities()
@@ -1053,6 +1061,11 @@ export default function App() {
         theme={theme}
         onToggleTheme={toggleTheme}
         onOpenHtmlViewer={() => setModalType("html_viewer")}
+        onOpenPermissionOnboarding={() => {
+          setModalType("none");
+          setShowPermissionOnboarding(true);
+        }}
+        onOpenImageGenerator={() => setModalType("image_generator")}
       />
 
       {/* Standalone HTML File Viewer & Downloader Modal */}
@@ -1159,6 +1172,12 @@ export default function App() {
 
       {/* Premium Dark Web Push Notification Permission Popup */}
       <WebPushPopup userUid={user?.uid} />
+
+      {/* Camera & Microphone Permission Onboarding Screen (Chrome + Android friendly) */}
+      <PermissionOnboardingModal
+        isOpen={showPermissionOnboarding}
+        onContinue={() => setShowPermissionOnboarding(false)}
+      />
     </div>
   );
 }

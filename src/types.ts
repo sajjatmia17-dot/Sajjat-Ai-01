@@ -579,3 +579,125 @@ export interface AudioLibraryState {
   playlist: UniversalSearchResultItem[];
   recentlyPlayed: UniversalSearchResultItem[];
 }
+
+export type SmartFeatureId =
+  | "smart_daily_planner"
+  | "universal_translator"
+  | "screen_intelligence"
+  | "meeting_intelligence"
+  | "live_vision"
+  | "smart_memory"
+  | "voice_command_center"
+  | "document_intelligence"
+  | "personal_tutor"
+  | "object_intelligence"
+  | "travel_companion"
+  | "workflow_automation"
+  | "creative_studio"
+  | "code_intelligence"
+  | "knowledge_hub"
+  | "live_conversation"
+  | "life_dashboard";
+
+export type SmartFeatureCategory = "core" | "productivity" | "media_vision" | "learning_life";
+export type SmartFeatureStatus = "available" | "in_development" | "coming_soon" | "maintenance";
+export type SmartFeatureAccessTier = "free" | "premium";
+export type SmartFeatureRolloutStage = "all" | "beta" | "admin_only";
+export type SmartFeatureAllowedRole = "all" | "logged_in" | "premium" | "admin";
+
+export interface LiveVisionPolicy {
+  masterEnabled: boolean;
+  frontCameraEnabled: boolean;
+  backCameraEnabled: boolean;
+  liveVoiceEnabled: boolean;
+  aiVoiceGuidanceEnabled: boolean;
+  realtimeVideoAnalysisEnabled: boolean;
+  requireCameraPermission: boolean;
+  requireMicrophonePermission: boolean;
+  sessionDurationLimitSec: number;
+  privacyPolicyText: string;
+  recordingAllowed: boolean;
+}
+
+export interface SmartFeatureGlobalControls {
+  globalKillSwitch: boolean;
+  globalMaintenanceMode: boolean;
+  globalMaintenanceMessage: string;
+  globalDailyLimitOverride: number;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface SmartFeatureConfig {
+  id: SmartFeatureId;
+  category?: SmartFeatureCategory;
+  name: string;
+  nameBn: string;
+  description: string;
+  enabled: boolean;
+  showInUserSettings: boolean;
+  status: SmartFeatureStatus;
+  accessTier: SmartFeatureAccessTier;
+  dailyUsageLimit: number;
+  maxSessionDurationSec?: number;
+  aiModel: string;
+  apiProvider: string;
+  maintenanceMode: boolean;
+  maintenanceMessage?: string;
+  rolloutStage?: SmartFeatureRolloutStage;
+  rolloutPercent?: number;
+  allowedRoles?: SmartFeatureAllowedRole[];
+  allowedPermissions: string[];
+  version: string;
+  updatedAt: string;
+  updatedBy: string;
+  liveVision?: LiveVisionPolicy;
+}
+
+export interface SmartFeatureActivityLog {
+  id: string;
+  featureId: SmartFeatureId | "global";
+  action: string;
+  actorUid: string;
+  actorEmail: string;
+  status: "allowed" | "blocked" | "used" | "error";
+  reason: string;
+  timestamp: string;
+}
+
+export interface SmartFeatureAccessResponse {
+  success: boolean;
+  allowed: boolean;
+  feature: SmartFeatureConfig;
+  globalControls?: SmartFeatureGlobalControls;
+  reason?: string;
+  usedToday: number;
+  remainingToday: number;
+  effectiveDailyLimit?: number;
+  isAdmin: boolean;
+  resultText?: string;
+}
+
+export interface SmartFeatureSystemHealth {
+  totalFeatures: number;
+  enabledCount: number;
+  availableCount: number;
+  maintenanceCount: number;
+  killSwitchActive: boolean;
+  geminiKeyConfigured: boolean;
+}
+
+export interface SmartFeatureAdminStateResponse {
+  success: boolean;
+  schemaVersion?: number;
+  globalControls?: SmartFeatureGlobalControls;
+  features: Record<SmartFeatureId, SmartFeatureConfig>;
+  logs: SmartFeatureActivityLog[];
+  updatedAt: string;
+  updatedBy: string;
+  todayStats: { totalUses: number; blockedCount: number; errorCount?: number };
+  perFeatureStats?: Record<SmartFeatureId, { uses: number; blocked: number; errors: number }>;
+  systemHealth?: SmartFeatureSystemHealth;
+}
+
+

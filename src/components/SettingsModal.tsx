@@ -12,10 +12,12 @@ import {
   Cpu, 
   Sliders,
   Palette,
-  Smartphone
+  Smartphone,
+  Sparkles as SparklesIcon
 } from "lucide-react";
 import { GeminiModelId, AVAILABLE_MODELS } from "../types";
 import { PhoneControlSettings } from "./PhoneControlSettings";
+import { SmartFeaturesUserPanel } from "./SmartFeaturesUserPanel";
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -25,6 +27,8 @@ interface SettingsModalProps {
   theme: "dark" | "light";
   onToggleTheme: () => void;
   onOpenHtmlViewer?: () => void;
+  onOpenPermissionOnboarding?: () => void;
+  onOpenImageGenerator?: () => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -34,8 +38,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSelectModel,
   theme,
   onToggleTheme,
+  onOpenPermissionOnboarding,
+  onOpenImageGenerator,
 }) => {
-  const [activeTab, setActiveTab] = useState<"general" | "phone_control">("general");
+  const [activeTab, setActiveTab] = useState<"general" | "phone_control" | "smart_features">("general");
 
   if (!isOpen) return null;
 
@@ -55,7 +61,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/75 backdrop-blur-xs animate-in fade-in duration-200">
       <div 
-        className={`w-full ${activeTab === "phone_control" ? "max-w-3xl" : "max-w-lg"} rounded-3xl bg-slate-900 border border-slate-700/80 shadow-2xl p-5 sm:p-6 text-slate-100 relative max-h-[90vh] overflow-y-auto scrollbar-thin scrollbar-thumb-slate-800 animate-in zoom-in-95 duration-150 transition-all`}
+        className={`w-full ${activeTab === "phone_control" || activeTab === "smart_features" ? "max-w-3xl" : "max-w-lg"} rounded-3xl bg-slate-900 border border-slate-700/80 shadow-2xl p-5 sm:p-6 text-slate-100 relative max-h-[90vh] overflow-y-auto scrollbar-thin scrollbar-thumb-slate-800 animate-in zoom-in-95 duration-150 transition-all`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -82,30 +88,42 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         {/* Settings Tab Navigation */}
-        <div className="mt-4 grid grid-cols-2 gap-2 p-1 rounded-2xl bg-slate-950/90 border border-slate-800">
+        <div className="mt-4 grid grid-cols-3 gap-1.5 sm:gap-2 p-1 rounded-2xl bg-slate-950/90 border border-slate-800">
           <button
             type="button"
             onClick={() => setActiveTab("general")}
-            className={`min-h-[44px] px-3 py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap cursor-pointer ${
+            className={`min-h-[44px] px-2 sm:px-3 py-2 rounded-xl text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1.5 sm:gap-2 transition-colors whitespace-nowrap cursor-pointer ${
               activeTab === "general"
                 ? "bg-indigo-600 text-white shadow-sm"
                 : "text-slate-400 hover:text-white"
             }`}
           >
-            <Sliders className="w-4 h-4 shrink-0" />
-            <span>সাধারণ ও মডেল</span>
+            <Sliders className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+            <span className="truncate">সাধারণ ও মডেল</span>
           </button>
           <button
             type="button"
             onClick={() => setActiveTab("phone_control")}
-            className={`min-h-[44px] px-3 py-2 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap cursor-pointer ${
+            className={`min-h-[44px] px-2 sm:px-3 py-2 rounded-xl text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1.5 sm:gap-2 transition-colors whitespace-nowrap cursor-pointer ${
               activeTab === "phone_control"
                 ? "bg-purple-600 text-white shadow-sm"
                 : "text-slate-400 hover:text-white"
             }`}
           >
-            <Smartphone className="w-4 h-4 shrink-0" />
+            <Smartphone className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
             <span className="truncate">Sajjat Ai Mobile Control</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("smart_features")}
+            className={`min-h-[44px] px-2 sm:px-3 py-2 rounded-xl text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1.5 sm:gap-2 transition-colors whitespace-nowrap cursor-pointer ${
+              activeTab === "smart_features"
+                ? "bg-cyan-600 text-white shadow-sm"
+                : "text-slate-400 hover:text-white"
+            }`}
+          >
+            <SparklesIcon className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+            <span className="truncate">Advanced AI Features</span>
           </button>
         </div>
 
@@ -113,6 +131,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         {activeTab === "phone_control" ? (
           <div className="py-4">
             <PhoneControlSettings theme={theme} isModalOpen={isOpen && activeTab === "phone_control"} />
+          </div>
+        ) : activeTab === "smart_features" ? (
+          <div className="py-4">
+            <SmartFeaturesUserPanel
+              isModalOpen={isOpen && activeTab === "smart_features"}
+              onOpenPermissionOnboarding={onOpenPermissionOnboarding}
+              onOpenImageGenerator={onOpenImageGenerator}
+            />
           </div>
         ) : (
         <div className="py-4 space-y-6">

@@ -15,18 +15,30 @@ import {
   testAdminProviderPing,
   getPublicAiCapabilities,
 } from "../../server/aiProviderService";
+import { GoogleGenAI } from "@google/genai";
 import {
   executeUniversalSearch,
   getUniversalSearchAdminStats,
   updateUniversalSearchConfig,
   clearUniversalSearchLogs,
 } from "../../server/universalSearchService";
+import {
+  isValidSmartFeatureId,
+  getPublicSmartFeatures,
+  getAdminSmartFeaturesState,
+  updateAdminSmartFeature,
+  updateAdminGlobalControls,
+  bulkToggleAllSmartFeatures,
+  clearSmartFeatureLogs,
+  evaluateFeatureAccess,
+  recordSmartFeatureError,
+} from "../../server/smartFeaturesService";
 
 const CORS_HEADERS: Record<string, string> = {
   "Content-Type": "application/json; charset=utf-8",
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
-  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
   "Cache-Control": "no-store",
 };
 
@@ -282,6 +294,210 @@ export default async (req: Request): Promise<Response> => {
       const body: any = await req.json().catch(() => ({}));
       const ping = await testAdminProviderPing(body);
       return jsonResponse(ping, ping.success ? 200 : 500);
+    }
+
+    // 6. Smart Features & Screen Intelligence Gateway (Public + Admin)
+    if (req.method === "GET" && pathname.endsWith("/smart-features/public")) {
+      return jsonResponse({ success: true, ...getPublicSmartFeatures() }, 200);
+    }
+
+    const sfAccessMatch = pathname.match(/\/smart-features\/([a-z0-9_]+)\/check-access$/);
+    if (req.method === "POST" && sfAccessMatch) {
+      const featureId = sfAccessMatch[1];
+      if (!isValidSmartFeatureId(featureId)) {
+        return jsonResponse({ success: false, error: "Invalid smart feature ID." }, 400);
+      }
+      const authHeader = req.headers.get("authorization") || "";
+      const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+      let actorUid = "guest";
+      let actorEmail = "guest";
+      let isAdminUser = false;
+      if (bearer) {
+        try {
+          const verified = await verifyFirebaseIdToken(bearer);
+          actorUid = verified.uid;
+          actorEmail = verified.email;
+          isAdminUser = isAuthorizedAdminUser(verified);
+        } catch {
+          // treat as guest if token missing/expired
+        }
+      }
+      const body: any = await req.json().catch(() => ({}));
+      const access = evaluateFeatureAccess({
+        featureId,
+        actorUid,
+        actorEmail,
+        isAdmin: isAdminUser,
+        isPremiumUser: false,
+        consume: false,
+        consentGiven: body?.consentGiven,
+        cameraFacing:
+          body?.cameraFacing === "user" || body?.cameraFacing === "environment"
+            ? body.cameraFacing
+            : undefined,
+      });
+      return jsonResponse({ success: access.allowed, ...access }, access.allowed ? 200 : 403);
+    }
+
+    const sfUseMatch = pathname.match(/\/smart-features\/([a-z0-9_]+)\/use$/);
+    if (req.method === "POST" && sfUseMatch) {
+      const featureId = sfUseMatch[1];
+      if (!isValidSmartFeatureId(featureId)) {
+        return jsonResponse({ success: false, error: "Invalid smart feature ID." }, 400);
+      }
+      const authHeader = req.headers.get("authorization") || "";
+      const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+      let actorUid = "guest";
+      let actorEmail = "guest";
+      let isAdminUser = false;
+      if (bearer) {
+        try {
+          const verified = await verifyFirebaseIdToken(bearer);
+          actorUid = verified.uid;
+          actorEmail = verified.email;
+          isAdminUser = isAuthorizedAdminUser(verified);
+        } catch {
+          // guest
+        }
+      }
+      const body: any = await req.json().catch(() => ({}));
+      const access = evaluateFeatureAccess({
+        featureId,
+        actorUid,
+        actorEmail,
+        isAdmin: isAdminUser,
+        isPremiumUser: false,
+        consume: true,
+        consentGiven: body?.consentGiven,
+        cameraFacing:
+          body?.cameraFacing === "user" || body?.cameraFacing === "environment"
+            ? body.cameraFacing
+            : undefined,
+      });
+      if (!access.allowed) {
+        return jsonResponse({ success: false, ...access }, 403);
+      }
+
+      const userPrompt = typeof body?.prompt === "string" ? body.prompt.trim().slice(0, 14000) : "";
+      const rawImg = typeof body?.imageBase64 === "string" ? body.imageBase64.trim() : "";
+      const cleanImg = rawImg.includes(",") ? rawImg.split(",")[1] || "" : rawImg;
+      const imgMime =
+        body?.imageMimeType === "image/png" || body?.imageMimeType === "image/webp" || body?.imageMimeType === "image/jpeg"
+          ? body.imageMimeType
+          : "image/jpeg";
+      const hasImage = cleanImg.length > 32 && cleanImg.length < 8_000_000;
+
+      const rawDoc = typeof body?.documentBase64 === "string" ? body.documentBase64.trim() : "";
+      const cleanDoc = rawDoc.includes(",") ? rawDoc.split(",")[1] || "" : rawDoc;
+      const docMime = typeof body?.documentMimeType === "string" ? body.documentMimeType.trim() : "application/pdf";
+      const hasPdfDoc = cleanDoc.length > 32 && cleanDoc.length < 10_000_000 && docMime === "application/pdf";
+
+      const effectivePrompt =
+        userPrompt ||
+        (featureId === "screen_intelligence"
+          ? "এই স্ক্রিন বা স্ক্রিনশট বিশ্লেষণ করে কী দেখা যাচ্ছে ও করণীয় কী তা ধাপে ধাপে বাংলায় বলুন।"
+          : "অনুগ্রহ করে স্পষ্ট ও সহায়ক উত্তর দিন।");
+
+      let resultText = "";
+      try {
+        const serverGeminiKey = (process.env.GEMINI_API_KEY || "").trim();
+        const sysInst = `You are Sajjat Ai 3.8 Flash (${access.feature.name}). Respond clearly in Bengali (বাংলা) unless English is requested. Never expose internal provider or raw model names.`;
+        if (serverGeminiKey && serverGeminiKey !== "MY_GEMINI_API_KEY" && (hasImage || hasPdfDoc)) {
+          const directClient = new GoogleGenAI({
+            apiKey: serverGeminiKey,
+            httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+          });
+          const inputContent: any = hasPdfDoc
+            ? [
+                { type: "document", mime_type: "application/pdf", data: cleanDoc },
+                { type: "text", text: effectivePrompt },
+              ]
+            : [
+                { type: "image", mime_type: imgMime, data: cleanImg },
+                { type: "text", text: effectivePrompt },
+              ];
+          const interaction = await directClient.interactions.create({
+            model: "gemini-helium",
+            system_instruction: sysInst,
+            input: inputContent,
+            store: false,
+          });
+          resultText = interaction.output_text?.trim() || "";
+        } else {
+          const aiRes = await executeChatWithFallback({
+            message: effectivePrompt,
+            ...(hasImage ? { imageBase64: cleanImg, imageMimeType: imgMime } : {}),
+            requestedModel: access.feature.aiModel,
+            preferredProviderId:
+              access.feature.apiProvider !== "custom" ? access.feature.apiProvider : undefined,
+            systemInstruction: sysInst,
+          });
+          resultText = aiRes.reply || "";
+        }
+        if (!resultText) {
+          throw new Error("Sajjat Ai থেকে কোনো উত্তর পাওয়া যায়নি।");
+        }
+      } catch (err: any) {
+        const msg = err?.message || "AI বিশ্লেষণ সম্পন্ন করা যায়নি।";
+        recordSmartFeatureError(featureId, actorUid, actorEmail, msg);
+        return jsonResponse(
+          {
+            success: false,
+            allowed: true,
+            feature: access.feature,
+            reason: `Sajjat Ai প্রসেসিং ত্রুটি: ${msg}`,
+            usedToday: access.usedToday,
+            remainingToday: access.remainingToday,
+            isAdmin: isAdminUser,
+          },
+          502
+        );
+      }
+
+      return jsonResponse({ success: true, ...access, resultText }, 200);
+    }
+
+    if (req.method === "GET" && pathname.endsWith("/admin/smart-features")) {
+      const authRes = await authenticateAdmin(req);
+      if (authRes.authorized === false) return authRes.response;
+      const limit = Number(url.searchParams.get("limit")) || 200;
+      return jsonResponse({ success: true, ...getAdminSmartFeaturesState(limit) }, 200);
+    }
+
+    if (req.method === "PUT" && pathname.endsWith("/admin/smart-features/global")) {
+      const authRes = await authenticateAdmin(req);
+      if (authRes.authorized === false) return authRes.response;
+      const body: any = await req.json().catch(() => ({}));
+      const globalControls = updateAdminGlobalControls(body, authRes.email);
+      return jsonResponse({ success: true, globalControls }, 200);
+    }
+
+    if (req.method === "POST" && pathname.endsWith("/admin/smart-features/bulk")) {
+      const authRes = await authenticateAdmin(req);
+      if (authRes.authorized === false) return authRes.response;
+      const body: any = await req.json().catch(() => ({}));
+      const result = bulkToggleAllSmartFeatures(Boolean(body?.enabled), authRes.email);
+      return jsonResponse({ success: true, ...result }, 200);
+    }
+
+    if (req.method === "POST" && pathname.endsWith("/admin/smart-features/clear-logs")) {
+      const authRes = await authenticateAdmin(req);
+      if (authRes.authorized === false) return authRes.response;
+      const cleared = clearSmartFeatureLogs(authRes.email);
+      return jsonResponse({ success: true, cleared }, 200);
+    }
+
+    const adminSfMatch = pathname.match(/\/admin\/smart-features\/([a-z0-9_]+)$/);
+    if (req.method === "PUT" && adminSfMatch) {
+      const authRes = await authenticateAdmin(req);
+      if (authRes.authorized === false) return authRes.response;
+      const featureId = adminSfMatch[1];
+      if (!isValidSmartFeatureId(featureId)) {
+        return jsonResponse({ success: false, error: "Invalid smart feature ID." }, 400);
+      }
+      const body: any = await req.json().catch(() => ({}));
+      const updated = updateAdminSmartFeature(featureId, body, authRes.email);
+      return jsonResponse({ success: true, feature: updated }, 200);
     }
 
     return jsonResponse({ error: "Unsupported endpoint in AI gateway" }, 404);

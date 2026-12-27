@@ -83,6 +83,14 @@
           ".write": true
         }
       }
+    },
+    "smart_feature_controls": {
+      ".read": true,
+      ".write": "auth != null && auth.token.email == 'sajjatmia17@gmail.com' && auth.token.email_verified == true"
+    },
+    "smart_feature_activity_logs": {
+      ".read": "auth != null && auth.token.email == 'sajjatmia17@gmail.com' && auth.token.email_verified == true",
+      ".write": "auth != null && auth.token.email == 'sajjatmia17@gmail.com' && auth.token.email_verified == true"
     }
   }
 }
